@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'api.dart';
+import 'printer.dart';
 
 void main() => runApp(const BarApp());
 
@@ -21,7 +22,51 @@ String hora(DateTime? d) {
 }
 
 final navKey = GlobalKey<NavigatorState>();
+final avisos = GlobalKey<ScaffoldMessengerState>();
 final api = Barsistem();
+final impresora = Impresora();
+
+/// Imprime una comanda en la impresora de quien despacha. La orden ya está
+/// guardada en el servidor cuando se llega aquí: si la impresora falla (sin
+/// papel, apagada, lejos) no se pierde nada, y se avisa con un botón para
+/// volver a intentarlo.
+Future<bool> imprimirComanda(Comanda c, {bool reimpresion = false}) async {
+  final m = avisos.currentState;
+  if (!impresora.elegida) {
+    m?.showSnackBar(
+      SnackBar(
+        content: const Text('Comanda sin imprimir: no hay impresora elegida.'),
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          label: 'ELEGIR',
+          onPressed: () => navKey.currentState?.push(MaterialPageRoute(builder: (_) => const PrinterPage())),
+        ),
+      ),
+    );
+    return false;
+  }
+  final error = await impresora.imprimir(bytesDeComanda(c, columnas: impresora.columnas, reimpresion: reimpresion));
+  if (error == null) return true;
+  m?.showSnackBar(
+    SnackBar(
+      content: Text('Comanda #${c.id} SIN IMPRIMIR. $error'),
+      backgroundColor: red,
+      duration: const Duration(seconds: 12),
+      action: SnackBarAction(
+        label: 'REIMPRIMIR',
+        textColor: Colors.white,
+        onPressed: () => imprimirComanda(c, reimpresion: true),
+      ),
+    ),
+  );
+  return false;
+}
+
+/// Imprime la comanda que dejó la última operación, si dejó alguna.
+void imprimirPendiente() {
+  final c = api.tomarComanda();
+  if (c != null) imprimirComanda(c);
+}
 
 /// BLOQUEAR: vuelve al PIN de inmediato; el cierre en el servidor no debe
 /// impedir el bloqueo si la red falla. Lo que quedó sin enviar no se pierde.
@@ -111,6 +156,7 @@ class BarApp extends StatelessWidget {
       ),
     ),
     navigatorKey: navKey,
+    scaffoldMessengerKey: avisos,
     builder: (_, child) => IdleGuard(onLock: lockSession, child: child!),
     home: const StartPage(),
   );
@@ -129,6 +175,7 @@ class _StartState extends State<StartPage> {
   @override
   void initState() {
     super.initState();
+    impresora.cargar();
     comprobar();
   }
 
@@ -150,7 +197,7 @@ class Marca extends StatelessWidget {
   @override
   Widget build(BuildContext c) => const Column(
     children: [
-      Icon(Icons.point_of_sale_rounded, size: 52, color: gold),
+      Image(image: AssetImage('assets/icono.png'), width: 84, height: 84),
       SizedBox(height: 8),
       Text('BARSISTEM', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, letterSpacing: 2)),
       Text('POS TOUCH', style: TextStyle(color: gold, letterSpacing: 1.5)),
@@ -860,6 +907,11 @@ class _TablesState extends State<TablesPage> {
         ),
         actions: [
           IconButton(onPressed: loading ? null : load, icon: const Icon(Icons.refresh)),
+          IconButton(
+            tooltip: 'Impresora y comandas',
+            onPressed: () => Navigator.push(c, MaterialPageRoute(builder: (_) => const PrinterPage())),
+            icon: const Icon(Icons.print_outlined),
+          ),
           Padding(
             padding: const EdgeInsets.only(right: 8),
             child: FilledButton.icon(
@@ -1089,7 +1141,9 @@ class _OrderState extends State<OrderPage> {
       final o = await api.orden(mesaId);
       if (mounted) setState(() => orden = o);
     } catch (e) {
-      if (mounted) snack(errorText(e));
+      if (!mounted) return;
+      snack(errorText(e));
+      if (e is ApiException && e.codigo == 'ajena') Navigator.pop(context);
     }
   }
 
@@ -1104,6 +1158,9 @@ class _OrderState extends State<OrderPage> {
       if (mounted) snack(errorText(e));
       // La cuenta cambió por debajo: se trae lo que hay ahora.
       if (e.codigo == 'cambio' || e.codigo == 'catalogo') await cargar();
+      // Otra persona tomó esta mesa mientras tanto: ya no es de esta pantalla.
+      // Lo que no se envió se queda guardado para ponerlo en otra mesa.
+      if (e.codigo == 'ajena' && mounted) Navigator.pop(context);
       return false;
     } catch (e) {
       if (mounted) snack(errorText(e));
@@ -1147,6 +1204,8 @@ class _OrderState extends State<OrderPage> {
       pending.clear();
       orden = o;
     });
+    // La comanda: solo lo que se acaba de enviar, no la cuenta entera.
+    if (ok) imprimirPendiente();
     if (ok && mounted) {
       snack('Orden enviada · $etiqueta');
       Navigator.pop(context); // Enviar y seguir atendiendo.
@@ -1214,6 +1273,8 @@ class _OrderState extends State<OrderPage> {
     if (a == null) return;
     final vacia = orden?.puestos.fold<int>(0, (s, x) => s + x.lineas.length) == 1 && cuantas == l.cantidad;
     final ok = await hacer(() async => orden = await api.cancelar(mesaId, p.id, l, cuantas, a.pin, a.motivo));
+    // Quien despacha tiene que enterarse de que ya no va.
+    if (ok) imprimirPendiente();
     if (!ok || !mounted) return;
     snack('Cancelado: $cuantas × ${l.nombre}');
     // La cuenta de un cliente sin mesa desaparece al quedarse vacía.
@@ -1224,6 +1285,7 @@ class _OrderState extends State<OrderPage> {
     final a = await pedirAutorizacion(context, 'Anular la orden completa', '$etiqueta · ${money(orden?.total ?? 0)}');
     if (a == null) return;
     final ok = await hacer(() => api.anular(mesaId, a.pin, a.motivo));
+    if (ok) imprimirPendiente();
     if (ok && mounted) {
       snack('Orden anulada · $etiqueta');
       Navigator.pop(context);
@@ -1600,10 +1662,12 @@ class _OrderState extends State<OrderPage> {
             onSelected: (v) => switch (v) {
               'nombre' => ponerNombre(),
               'mover' => cambiarMesa(),
+              'comandas' => Navigator.push(c, MaterialPageRoute(builder: (_) => PrinterPage(mesaId: mesaId, titulo: etiqueta))),
               _ => anular(),
             },
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'nombre', child: Text('Poner nombre')),
+              const PopupMenuItem(value: 'comandas', child: Text('Reimprimir comandas')),
               PopupMenuItem(value: 'mover', enabled: o?.tieneEnviado ?? false, child: const Text('Cambiar de mesa')),
               PopupMenuItem(value: 'anular', enabled: o?.tieneEnviado ?? false, child: const Text('Anular la orden')),
             ],
@@ -1771,4 +1835,224 @@ class ProductTile extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Impresora de comandas: cuál es, y reimprimir las recientes (se acabó el
+/// papel, se perdió el ticket). Con [mesaId] muestra solo las de esa mesa.
+class PrinterPage extends StatefulWidget {
+  const PrinterPage({super.key, this.mesaId, this.titulo = ''});
+  final int? mesaId;
+  final String titulo;
+  @override
+  State<PrinterPage> createState() => _PrinterState();
+}
+
+class _PrinterState extends State<PrinterPage> {
+  List<({String nombre, String mac})>? encontradas;
+  List<Comanda>? comandas;
+  String error = '';
+  bool busy = false;
+  final imprimiendo = <int>{};
+
+  @override
+  void initState() {
+    super.initState();
+    cargarComandas();
+  }
+
+  void snack(String text) => avisos.currentState?.showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> cargarComandas() async {
+    if (!api.loggedIn) return;
+    try {
+      final l = await api.comandas(mesaId: widget.mesaId);
+      if (mounted) setState(() => comandas = l);
+    } catch (e) {
+      if (mounted) setState(() => comandas = []);
+    }
+  }
+
+  Future<void> buscar() async {
+    setState(() {
+      busy = true;
+      error = '';
+    });
+    try {
+      final l = await impresora.vinculadas();
+      if (mounted) setState(() => encontradas = [for (final b in l) (nombre: b.name, mac: b.macAdress)]);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => error = e.message);
+    } catch (_) {
+      if (mounted) setState(() => error = 'No se pudo leer el Bluetooth de este equipo.');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> probar() async {
+    setState(() => busy = true);
+    final e = await impresora.imprimir(bytesDePrueba(api.nombre.isEmpty ? 'POS Touch' : api.nombre, columnas: impresora.columnas));
+    if (!mounted) return;
+    setState(() => busy = false);
+    snack(e ?? 'Prueba enviada a ${impresora.nombre}.');
+  }
+
+  Future<void> reimprimir(Comanda c) async {
+    setState(() => imprimiendo.add(c.id));
+    final ok = await imprimirComanda(c, reimpresion: true);
+    if (!mounted) return;
+    setState(() => imprimiendo.remove(c.id));
+    if (ok) snack('Comanda #${c.id} reimpresa.');
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    final lista = comandas;
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.mesaId == null ? 'Impresora y comandas' : 'Comandas · ${widget.titulo}')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.print, color: impresora.elegida ? gold : Colors.white38),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        impresora.elegida ? impresora.nombre : 'Sin impresora elegida',
+                        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'La impresora de quien despacha. Tiene que estar vinculada antes en los ajustes de Bluetooth de la tablet.',
+                  style: TextStyle(color: Colors.white60),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    FilledButton.icon(
+                      onPressed: busy ? null : buscar,
+                      icon: const Icon(Icons.bluetooth_searching),
+                      label: Text(impresora.elegida ? 'CAMBIAR' : 'ELEGIR IMPRESORA'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy || !impresora.elegida ? null : probar,
+                      icon: const Icon(Icons.receipt_long),
+                      label: const Text('IMPRIMIR PRUEBA'),
+                    ),
+                    SegmentedButton<int>(
+                      segments: const [
+                        ButtonSegment(value: 32, label: Text('58 mm')),
+                        ButtonSegment(value: 48, label: Text('80 mm')),
+                      ],
+                      selected: {impresora.columnas},
+                      onSelectionChanged: (s) async {
+                        await impresora.ancho(s.first);
+                        if (mounted) setState(() {});
+                      },
+                    ),
+                  ],
+                ),
+                if (error.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Text(error, style: const TextStyle(color: red)),
+                  ),
+                if (encontradas != null) ...[
+                  const Divider(height: 24),
+                  if (encontradas!.isEmpty)
+                    const Text(
+                      'No hay ningún dispositivo vinculado. Enciende la impresora, vincúlala en Ajustes → Bluetooth y vuelve aquí.',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                  for (final b in encontradas!)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(b.mac == impresora.mac ? Icons.check_circle : Icons.bluetooth, color: gold),
+                      title: Text(b.nombre.isEmpty ? b.mac : b.nombre),
+                      subtitle: Text(b.mac),
+                      onTap: () async {
+                        await impresora.elegir(b.mac, b.nombre.isEmpty ? b.mac : b.nombre);
+                        if (mounted) setState(() => encontradas = null);
+                      },
+                    ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          Row(
+            children: [
+              const Expanded(
+                child: Text('Comandas recientes', style: TextStyle(fontSize: 19, fontWeight: FontWeight.bold)),
+              ),
+              IconButton(onPressed: cargarComandas, icon: const Icon(Icons.refresh)),
+            ],
+          ),
+          if (lista == null)
+            const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator(color: gold)))
+          else if (lista.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('Todavía no hay comandas.', style: TextStyle(color: Colors.white54)),
+            ),
+          for (final x in lista ?? const <Comanda>[])
+            Container(
+              margin: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: panel,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: (x.tipo == 'cancelacion' ? red : Colors.white24).withValues(alpha: .6)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '${x.tipo == 'cancelacion' ? 'CANCELACIÓN · ' : ''}${x.mesa}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                            color: x.tipo == 'cancelacion' ? red : null,
+                          ),
+                        ),
+                        Text(
+                          '#${x.id} · ${hora(DateTime.tryParse(x.fecha)?.toLocal())} · ${x.mesera}',
+                          style: const TextStyle(color: Colors.white60, fontSize: 12),
+                        ),
+                        const SizedBox(height: 4),
+                        for (final l in x.lineas)
+                          Text('${qtyText(l.cantidad)} × ${l.nombre}${l.nota.isEmpty ? '' : '  (${l.nota})'}'),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: imprimiendo.contains(x.id) ? null : () => reimprimir(x),
+                    icon: const Icon(Icons.print_outlined),
+                    label: Text(imprimiendo.contains(x.id) ? '…' : 'REIMPRIMIR'),
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

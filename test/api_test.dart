@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 
 import 'package:mesero_pos/api.dart';
+import 'package:mesero_pos/printer.dart';
 
 Map<String, dynamic> ordenJson({String estado = 'ocupada', Object? factura}) => {
   'id': 1791387492847534,
@@ -32,6 +33,7 @@ Map<String, dynamic> ordenJson({String estado = 'ocupada', Object? factura}) => 
 };
 
 void main() {
+  comandaTests();
   test('La orden se lee con los totales del servidor', () {
     final o = Orden.fromJson(ordenJson());
     expect(o.mesa.id, 1791387492847534); // los ids son marcas de tiempo largas
@@ -185,6 +187,112 @@ void main() {
     // Y al volver la primera, lo suyo sigue ahi.
     api.usuario = {'id': 7};
     expect(api.borradorDe(4).single.cantidad, 2);
+  });
+}
+
+/// El texto que sale en el papel: los bytes sin las ordenes ESC/POS (ESC @,
+/// ESC a n, ESC E n, ESC d n, GS ! n), que no se imprimen.
+String texto(List<int> bytes) {
+  final out = <int>[];
+  for (var i = 0; i < bytes.length; i++) {
+    final b = bytes[i];
+    if (b == 0x1B) {
+      i += bytes[i + 1] == 0x40 ? 1 : 2;
+    } else if (b == 0x1D) {
+      i += 2;
+    } else {
+      out.add(b);
+    }
+  }
+  return String.fromCharCodes(out);
+}
+
+void comandaTests() {
+  const una = Comanda(
+    id: 87,
+    tipo: 'orden',
+    fecha: '2026-10-07T20:35:00.000Z',
+    mesa: 'Zona VIP',
+    orden: 12,
+    mesera: 'Cristina',
+    lineas: [LineaComanda(1, 'Presidente', ''), LineaComanda(2, 'Piña Colada', 'Sin azúcar')],
+  );
+
+  test('La comanda impresa lleva solo lo enviado, sin precios y sin tildes', () {
+    final t = texto(bytesDeComanda(una));
+    expect(t, contains('COMANDA'));
+    expect(t, contains('Zona VIP'));
+    expect(t, contains('#87'));
+    expect(t, contains('Orden 12'));
+    expect(t, contains('Mesera: Cristina'));
+    expect(t, contains('1 x Presidente'));
+    expect(t, contains('2 x Pina Colada'));
+    expect(t, contains('* Sin azucar'));
+    expect(t, isNot(contains('RD')));
+    expect(t, isNot(contains('REIMPRESION')));
+    // Empieza reiniciando la impresora y termina avanzando el papel.
+    expect(bytesDeComanda(una).take(2), [0x1B, 0x40]);
+    expect(bytesDeComanda(una).reversed.take(3).toList().reversed, [0x1B, 0x64, 3]);
+  });
+
+  test('Una reimpresion lo dice, y una cancelacion dice que quitar y quien autorizo', () {
+    expect(texto(bytesDeComanda(una, reimpresion: true)), contains('** REIMPRESION **'));
+    const x = Comanda(
+      id: 88,
+      tipo: 'cancelacion',
+      fecha: '2026-10-07T20:40:00.000Z',
+      mesa: 'Mesa 4',
+      mesera: 'Cristina',
+      autorizo: 'Carlos Caja',
+      motivo: 'El cliente cambió de idea',
+      lineas: [LineaComanda(1, 'Corona', '')],
+    );
+    final t = texto(bytesDeComanda(x, columnas: 48));
+    expect(t, contains('CANCELACION'));
+    expect(t, contains('QUITAR 1 x Corona'));
+    expect(t, contains('Autorizo: Carlos Caja'));
+    expect(t, contains('Motivo: El cliente cambio de idea'));
+    expect(t, isNot(contains('COMANDA')));
+  });
+
+  test('Ningun renglon se sale del papel', () {
+    const larga = Comanda(
+      id: 1,
+      tipo: 'orden',
+      fecha: '',
+      mesa: 'Cumpleanos de la familia Rodriguez',
+      lineas: [LineaComanda(12, 'Botella de ron anejo reserva especial doce anos', 'Con mucho hielo aparte y limones cortados')],
+    );
+    for (final cols in [32, 48]) {
+      final lineas = texto(bytesDeComanda(larga, columnas: cols)).split('\n');
+      expect(lineas.every((l) => l.length <= cols), isTrue, reason: 'papel de $cols columnas');
+    }
+    expect(renglones('uno dos tres', 7), ['uno dos', 'tres']);
+    expect(renglones('supercalifragilistico', 8), ['supercal', 'ifragili', 'stico']);
+  });
+
+  test('La comanda llega con la respuesta de enviar y se recoge una sola vez', () async {
+    final api = Barsistem(
+      client: MockClient(
+        (_) async => http.Response(
+          jsonEncode({
+            'ok': true,
+            'orden': ordenJson(),
+            'comanda': {
+              'id': 90, 'tipo': 'orden', 'fecha': '2026-10-07T20:35:00.000Z', 'mesa': 'Mesa 4', 'orden': 12, 'mesera': 'Cristina',
+              'lineas': [{'cantidad': 1, 'nombre': 'Presidente', 'nota': ''}],
+            },
+          }),
+          200,
+        ),
+      ),
+    )..token = 't';
+    const p = Producto(id: 1, nombre: 'Presidente', categoria: 'Cervezas', precio: 150, itbis: true);
+    await api.enviar(5, 401, [Borrador(p)]);
+    final c = api.tomarComanda();
+    expect(c?.id, 90);
+    expect(c?.lineas.single.cantidad, 1); // la cuenta tiene mas; la comanda, solo lo nuevo
+    expect(api.tomarComanda(), isNull);
   });
 }
 

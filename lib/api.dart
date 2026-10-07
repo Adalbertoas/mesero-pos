@@ -179,6 +179,48 @@ class Orden {
   bool get pendienteDeCobro => mesa.estado == 'pendiente_cobro';
 }
 
+class LineaComanda {
+  const LineaComanda(this.cantidad, this.nombre, this.nota);
+  final num cantidad;
+  final String nombre, nota;
+}
+
+/// Lo que se imprime para quien despacha: SOLO lo que se envió (o se canceló)
+/// en ese momento, no la cuenta entera. Sin precios.
+class Comanda {
+  const Comanda({
+    required this.id,
+    required this.tipo,
+    required this.fecha,
+    required this.mesa,
+    required this.lineas,
+    this.orden,
+    this.mesera = '',
+    this.autorizo = '',
+    this.motivo = '',
+  });
+  factory Comanda.fromJson(Map<String, dynamic> j) => Comanda(
+    id: _i(j['id']),
+    tipo: _s(j['tipo']),
+    fecha: _s(j['fecha']),
+    mesa: _s(j['mesa']),
+    orden: j['orden'] == null ? null : _i(j['orden']),
+    mesera: _s(j['mesera']),
+    autorizo: _s(j['autorizo']),
+    motivo: _s(j['motivo']),
+    lineas: [
+      for (final l in (j['lineas'] as List?) ?? const [])
+        LineaComanda((l as Map)['cantidad'] is num ? l['cantidad'] as num : 0, _s(l['nombre']), _s(l['nota'])),
+    ],
+  );
+  final int id;
+
+  /// 'orden' o 'cancelacion'.
+  final String tipo, fecha, mesa, mesera, autorizo, motivo;
+  final int? orden;
+  final List<LineaComanda> lineas;
+}
+
 /// Algo que la mesera tocó y todavía no envió. Solo vive en este equipo.
 class Borrador {
   Borrador(this.producto, {this.cantidad = 1, this.nota = ''});
@@ -371,7 +413,30 @@ class Barsistem {
     );
   }
 
-  Orden _orden(dynamic d) => Orden.fromJson(((d as Map)['orden'] as Map).cast<String, dynamic>());
+  /// La comanda que dejó la última operación (enviar o cancelar). Quien la
+  /// imprime la recoge con [tomarComanda], una sola vez.
+  Comanda? _comanda;
+  Comanda? tomarComanda() {
+    final c = _comanda;
+    _comanda = null;
+    return c;
+  }
+
+  void _guardarComanda(dynamic d) {
+    final c = d is Map ? d['comanda'] : null;
+    _comanda = c is Map ? Comanda.fromJson(c.cast<String, dynamic>()) : null;
+  }
+
+  Orden _orden(dynamic d) {
+    _guardarComanda(d);
+    return Orden.fromJson(((d as Map)['orden'] as Map).cast<String, dynamic>());
+  }
+
+  /// Comandas recientes del local, para reimprimir.
+  Future<List<Comanda>> comandas({int? mesaId}) async {
+    final l = await _send('GET', '/api/pos/comandas${mesaId != null ? '?mesaId=$mesaId' : ''}');
+    return [for (final c in (l as List?) ?? const []) Comanda.fromJson((c as Map).cast<String, dynamic>())];
+  }
 
   Future<Orden> orden(int mesaId) async =>
       Orden.fromJson((await _send('GET', '/api/pos/orden?mesa=$mesaId') as Map).cast<String, dynamic>());
@@ -399,8 +464,9 @@ class Barsistem {
         'motivo': motivo,
       }));
 
-  Future<void> anular(int mesaId, String pin, String motivo) =>
-      _send('POST', '/api/pos/cancelar', body: {'mesaId': mesaId, 'todo': true, 'pin': pin, 'motivo': motivo});
+  Future<void> anular(int mesaId, String pin, String motivo) async => _guardarComanda(
+    await _send('POST', '/api/pos/cancelar', body: {'mesaId': mesaId, 'todo': true, 'pin': pin, 'motivo': motivo}),
+  );
 
   Future<Orden> factura(int mesaId) async => _orden(await _send('POST', '/api/pos/factura', body: {'mesaId': mesaId}));
 

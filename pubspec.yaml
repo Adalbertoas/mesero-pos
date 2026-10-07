@@ -36,6 +36,8 @@ dependencies:
   cupertino_icons: ^1.0.8
   flutter_secure_storage: ^9.2.2
   http: ^1.2.2
+  print_bluetooth_thermal: ^1.2.1
+  permission_handler: 11.4.0
 
 dev_dependencies:
   flutter_test:
@@ -58,6 +60,9 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  assets:
+    - assets/icono.png
 
   # To add assets to your application, add an assets section, like this:
   # assets:
