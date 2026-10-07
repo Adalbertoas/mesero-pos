@@ -10,21 +10,26 @@ const navy = Color(0xff101a22),
     gold = Color(0xffe1b94d),
     green = Color(0xff58a881),
     red = Color(0xffd56f64),
-    blue = Color(0xff669dcf);
-const idleSeconds = int.fromEnvironment('POS_IDLE_SECONDS', defaultValue: 60);
-String money(num n) => 'RD\$ ${n.toStringAsFixed(2)}';
+    blue = Color(0xff669dcf),
+    amber = Color(0xffcf9a4e);
+String money(num n) => '${api.moneda} ${n.toStringAsFixed(2)}';
 String qtyText(num n) => n % 1 == 0 ? '${n.toInt()}' : '$n';
+String hora(DateTime? d) {
+  if (d == null) return '';
+  final h = d.hour % 12 == 0 ? 12 : d.hour % 12;
+  return '$h:${d.minute.toString().padLeft(2, '0')} ${d.hour < 12 ? 'AM' : 'PM'}';
+}
 
 final navKey = GlobalKey<NavigatorState>();
 final api = Barsistem();
 
-/// Vuelve al inicio de sesión de inmediato; el cierre en el servidor no debe
-/// impedir el bloqueo si la red falla.
+/// BLOQUEAR: vuelve al PIN de inmediato; el cierre en el servidor no debe
+/// impedir el bloqueo si la red falla. Lo que quedó sin enviar no se pierde.
 Future<void> lockSession() async {
   if (!api.loggedIn) return;
   final cierre = api.logout();
   navKey.currentState?.pushAndRemoveUntil(
-    MaterialPageRoute(builder: (_) => const LoginPage()),
+    MaterialPageRoute(builder: (_) => const StartPage()),
     (_) => false,
   );
   try {
@@ -38,14 +43,29 @@ String errorText(Object e) {
     if (e.code == 401 && api.loggedIn) lockSession();
     return e.message;
   }
-  return 'No se pudo conectar al servidor.';
+  return 'No se pudo conectar al servidor ($posApiUrl).';
 }
+
+String estadoLabel(String e) => switch (e) {
+  'ocupada' => 'OCUPADA',
+  'cuenta_solicitada' => 'CUENTA SOLICITADA',
+  'pendiente_cobro' => 'PENDIENTE DE COBRO',
+  'pagada' => 'PAGADA',
+  _ => 'LIBRE',
+};
+Color estadoColor(String e) => switch (e) {
+  'ocupada' => gold,
+  'cuenta_solicitada' => amber,
+  'pendiente_cobro' => blue,
+  'pagada' => green,
+  _ => Colors.white38,
+};
 
 IconData iconFor(String category) {
   final c = category.toLowerCase();
   if (c.contains('cerve')) return Icons.sports_bar;
   if (c.contains('coct') || c.contains('trago')) return Icons.local_bar;
-  if (c.contains('comida') || c.contains('cocina') || c.contains('picad')) {
+  if (c.contains('comida') || c.contains('cocina') || c.contains('picad') || c.contains('boquita')) {
     return Icons.restaurant;
   }
   if (c.contains('refresc') || c.contains('agua') || c.contains('jugo')) {
@@ -53,6 +73,14 @@ IconData iconFor(String category) {
   }
   return Icons.liquor;
 }
+
+InputDecoration campo(String label, IconData icon) => InputDecoration(
+  labelText: label,
+  prefixIcon: Icon(icon),
+  filled: true,
+  fillColor: panel,
+  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+);
 
 class BarApp extends StatelessWidget {
   const BarApp({super.key});
@@ -63,26 +91,388 @@ class BarApp extends StatelessWidget {
       useMaterial3: true,
       brightness: Brightness.dark,
       scaffoldBackgroundColor: navy,
-      colorScheme: ColorScheme.fromSeed(
-        seedColor: gold,
-        brightness: Brightness.dark,
-        surface: panel,
-      ),
+      colorScheme: ColorScheme.fromSeed(seedColor: gold, brightness: Brightness.dark, surface: panel),
       appBarTheme: const AppBarTheme(backgroundColor: navy),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
           backgroundColor: gold,
           foregroundColor: navy,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
+          minimumSize: const Size(48, 52),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          textStyle: const TextStyle(fontWeight: FontWeight.bold),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(48, 52),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
           textStyle: const TextStyle(fontWeight: FontWeight.bold),
         ),
       ),
     ),
     navigatorKey: navKey,
     builder: (_, child) => IdleGuard(onLock: lockSession, child: child!),
-    home: const LoginPage(),
+    home: const StartPage(),
+  );
+}
+
+/// Decide por dónde se entra: un equipo activado pide el PIN; uno nuevo tiene
+/// que activarlo antes un administrador.
+class StartPage extends StatefulWidget {
+  const StartPage({super.key});
+  @override
+  State<StartPage> createState() => _StartState();
+}
+
+class _StartState extends State<StartPage> {
+  bool? activado;
+  @override
+  void initState() {
+    super.initState();
+    comprobar();
+  }
+
+  Future<void> comprobar() async {
+    final a = await api.equipoActivado();
+    if (mounted) setState(() => activado = a);
+  }
+
+  @override
+  Widget build(BuildContext c) => switch (activado) {
+    null => const Scaffold(body: Center(child: CircularProgressIndicator(color: gold))),
+    true => PinPage(alDesactivar: comprobar),
+    false => ActivatePage(alActivar: comprobar),
+  };
+}
+
+class Marca extends StatelessWidget {
+  const Marca({super.key});
+  @override
+  Widget build(BuildContext c) => const Column(
+    children: [
+      Icon(Icons.point_of_sale_rounded, size: 52, color: gold),
+      SizedBox(height: 8),
+      Text('BARSISTEM', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, letterSpacing: 2)),
+      Text('POS TOUCH', style: TextStyle(color: gold, letterSpacing: 1.5)),
+    ],
+  );
+}
+
+/// Teclado numérico. El PIN nunca se pinta: solo puntos.
+class PinPad extends StatelessWidget {
+  const PinPad({super.key, required this.pin, required this.onChanged, required this.onOk, this.enabled = true});
+  final String pin;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onOk;
+  final bool enabled;
+
+  Widget tecla(Widget child, VoidCallback? tap, {Color? fondo, Color? color}) => Padding(
+    padding: const EdgeInsets.all(5),
+    child: SizedBox(
+      height: 68,
+      child: FilledButton(
+        onPressed: enabled ? tap : null,
+        style: FilledButton.styleFrom(
+          backgroundColor: fondo ?? panel,
+          foregroundColor: color ?? Colors.white,
+          textStyle: const TextStyle(fontSize: 28, fontWeight: FontWeight.w600),
+        ),
+        child: child,
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext c) {
+    Widget digito(String d) => Expanded(
+      child: tecla(Text(d), pin.length < 6 ? () => onChanged(pin + d) : null),
+    );
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            for (var i = 0; i < (pin.length < 4 ? 4 : pin.length); i++)
+              Container(
+                key: i < pin.length ? ValueKey('punto-lleno-$i') : null,
+                margin: const EdgeInsets.all(8),
+                width: 18,
+                height: 18,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: i < pin.length ? gold : Colors.transparent,
+                  border: Border.all(color: i < pin.length ? gold : Colors.white38, width: 2),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        for (final fila in const [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9']])
+          Row(children: [for (final d in fila) digito(d)]),
+        Row(
+          children: [
+            Expanded(
+              child: tecla(
+                const Icon(Icons.backspace_outlined),
+                pin.isEmpty ? null : () => onChanged(pin.substring(0, pin.length - 1)),
+                fondo: navy,
+              ),
+            ),
+            digito('0'),
+            Expanded(
+              child: tecla(const Icon(Icons.check, size: 32), pin.length >= 4 ? onOk : null, fondo: gold, color: navy),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class PinPage extends StatefulWidget {
+  const PinPage({super.key, required this.alDesactivar});
+  final VoidCallback alDesactivar;
+  @override
+  State<PinPage> createState() => _PinState();
+}
+
+class _PinState extends State<PinPage> {
+  String pin = '', error = '';
+  bool busy = false;
+  DateTime? bloqueadoHasta;
+  Timer? reloj;
+
+  int get espera {
+    final h = bloqueadoHasta;
+    if (h == null) return 0;
+    final s = h.difference(DateTime.now()).inSeconds + 1;
+    return s > 0 ? s : 0;
+  }
+
+  @override
+  void dispose() {
+    reloj?.cancel();
+    super.dispose();
+  }
+
+  Future<void> entrar() async {
+    if (busy || pin.length < 4) return;
+    setState(() {
+      busy = true;
+      error = '';
+    });
+    try {
+      await api.entrarConPin(pin);
+      if (!mounted) return;
+      Navigator.pushReplacement(context, MaterialPageRoute(builder: (_) => const TablesPage()));
+    } on ApiException catch (e) {
+      if (!mounted) return;
+      if (e.codigo == 'terminal') {
+        // El administrador desactivó este equipo: hay que activarlo de nuevo.
+        await api.olvidarEquipo();
+        widget.alDesactivar();
+        return;
+      }
+      setState(() {
+        pin = '';
+        if (e.codigo == 'bloqueado') {
+          bloqueadoHasta = DateTime.now().add(Duration(seconds: e.segundos));
+          reloj?.cancel();
+          reloj = Timer.periodic(const Duration(seconds: 1), (t) {
+            if (!mounted || espera == 0) t.cancel();
+            if (mounted) setState(() {});
+          });
+        } else {
+          error = e.message;
+        }
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          pin = '';
+          error = errorText(e);
+        });
+      }
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) {
+    final e = espera;
+    final mensaje = e > 0
+        ? 'Demasiados intentos. Espera ${e >= 60 ? '${(e / 60).ceil()} min' : '$e s'}.'
+        : error.isNotEmpty
+        ? error
+        : busy
+        ? 'Comprobando…'
+        : 'Ingresa tu PIN';
+    return Scaffold(
+      body: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 360),
+            child: Column(
+              children: [
+                const Marca(),
+                const SizedBox(height: 18),
+                Text(
+                  mensaje,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 17,
+                    color: e > 0 || error.isNotEmpty ? red : Colors.white70,
+                    fontWeight: e > 0 || error.isNotEmpty ? FontWeight.bold : FontWeight.normal,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                PinPad(
+                  pin: pin,
+                  enabled: !busy && e == 0,
+                  onChanged: (v) => setState(() {
+                    pin = v;
+                    error = '';
+                  }),
+                  onOk: entrar,
+                ),
+                const SizedBox(height: 10),
+                TextButton(
+                  onPressed: () => Navigator.push(c, MaterialPageRoute(builder: (_) => const LoginPage())),
+                  child: const Text('Entrar con usuario y contraseña'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Un equipo nuevo no puede pedir PIN hasta que un administrador lo activa.
+class ActivatePage extends StatefulWidget {
+  const ActivatePage({super.key, required this.alActivar});
+  final VoidCallback alActivar;
+  @override
+  State<ActivatePage> createState() => _ActivateState();
+}
+
+class _ActivateState extends State<ActivatePage> {
+  final nombre = TextEditingController(text: 'Tablet barra'),
+      user = TextEditingController(),
+      password = TextEditingController();
+  List<Local>? locales;
+  int? localId;
+  String error = '';
+  bool busy = false;
+
+  @override
+  void dispose() {
+    nombre.dispose();
+    user.dispose();
+    password.dispose();
+    super.dispose();
+  }
+
+  Future<void> activar() async {
+    if (busy) return;
+    if (nombre.text.trim().isEmpty || user.text.trim().isEmpty || password.text.isEmpty) {
+      setState(() => error = 'Completa el nombre del equipo, el usuario y la contraseña');
+      return;
+    }
+    if (locales != null && localId == null) {
+      setState(() => error = 'Elige en qué local está este equipo');
+      return;
+    }
+    setState(() {
+      busy = true;
+      error = '';
+    });
+    try {
+      await api.activarEquipo(
+        usuario: user.text.trim(),
+        password: password.text,
+        nombre: nombre.text.trim(),
+        sucursalId: localId,
+      );
+      widget.alActivar();
+    } on ElegirLocal catch (e) {
+      if (mounted) setState(() => locales = e.locales);
+    } catch (e) {
+      if (mounted) setState(() => error = errorText(e));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext c) => Scaffold(
+    body: Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Column(
+            children: [
+              const Marca(),
+              const SizedBox(height: 20),
+              const Text('Activar este equipo', style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 6),
+              const Text(
+                'Todavía no está autorizado para pedir PIN. Un administrador lo activa una sola vez.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white60),
+              ),
+              const SizedBox(height: 16),
+              TextField(controller: nombre, decoration: campo('Nombre del equipo', Icons.tablet_android)),
+              const SizedBox(height: 10),
+              if (locales != null) ...[
+                DropdownButtonFormField<int>(
+                  initialValue: localId,
+                  decoration: campo('Local donde está', Icons.store_outlined),
+                  items: [for (final l in locales!) DropdownMenuItem(value: l.id, child: Text(l.nombre))],
+                  onChanged: (v) => setState(() => localId = v),
+                ),
+                const SizedBox(height: 10),
+              ],
+              TextField(
+                controller: user,
+                autocorrect: false,
+                textInputAction: TextInputAction.next,
+                decoration: campo('Usuario administrador', Icons.person_outline),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: password,
+                obscureText: true,
+                onSubmitted: (_) => activar(),
+                decoration: campo('Contraseña', Icons.lock_outline),
+              ),
+              if (error.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Text(error, textAlign: TextAlign.center, style: const TextStyle(color: red)),
+                ),
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: busy ? null : activar,
+                  child: Text(busy ? 'ACTIVANDO…' : 'ACTIVAR ESTE EQUIPO'),
+                ),
+              ),
+              TextButton(
+                onPressed: () => Navigator.push(c, MaterialPageRoute(builder: (_) => const LoginPage())),
+                child: const Text('Entrar con usuario y contraseña'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
   );
 }
 
@@ -125,9 +515,10 @@ class _LoginState extends State<LoginPage> {
     try {
       await api.login(user.text.trim(), password.text);
       if (!mounted) return;
-      Navigator.pushReplacement(
+      Navigator.pushAndRemoveUntil(
         context,
         MaterialPageRoute(builder: (_) => const TablesPage()),
+        (_) => false,
       );
     } catch (e) {
       if (!mounted) return;
@@ -140,19 +531,9 @@ class _LoginState extends State<LoginPage> {
     }
   }
 
-  InputDecoration field(String label, IconData icon) => InputDecoration(
-    labelText: label,
-    prefixIcon: Icon(icon),
-    filled: true,
-    fillColor: panel,
-    border: OutlineInputBorder(
-      borderRadius: BorderRadius.circular(12),
-      borderSide: BorderSide.none,
-    ),
-  );
-
   @override
   Widget build(BuildContext c) => Scaffold(
+    appBar: AppBar(),
     body: Center(
       child: SingleChildScrollView(
         child: ConstrainedBox(
@@ -162,60 +543,35 @@ class _LoginState extends State<LoginPage> {
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const Icon(Icons.point_of_sale_rounded, size: 58, color: gold),
-                const SizedBox(height: 12),
-                const Text(
-                  'BARSISTEM',
-                  style: TextStyle(
-                    fontSize: 28,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 2,
-                  ),
-                ),
-                const Text(
-                  'POS • BAR • RESTAURANTE',
-                  style: TextStyle(color: gold, letterSpacing: 1.5),
-                ),
-                const SizedBox(height: 34),
-                const Text(
-                  'Iniciar sesión',
-                  style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
-                ),
+                const Marca(),
+                const SizedBox(height: 28),
+                const Text('Iniciar sesión', style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold)),
                 const SizedBox(height: 18),
                 TextField(
                   controller: user,
                   autocorrect: false,
                   textInputAction: TextInputAction.next,
-                  decoration: field('Usuario', Icons.person_outline),
+                  decoration: campo('Usuario', Icons.person_outline),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: password,
                   obscureText: true,
                   onSubmitted: (_) => login(),
-                  decoration: field('Contraseña', Icons.lock_outline),
+                  decoration: campo('Contraseña', Icons.lock_outline),
                 ),
                 if (error.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.only(top: 12),
-                    child: Text(
-                      error,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: red),
-                    ),
+                    child: Text(error, textAlign: TextAlign.center, style: const TextStyle(color: red)),
                   ),
                 const SizedBox(height: 18),
                 SizedBox(
                   width: double.infinity,
-                  height: 50,
                   child: FilledButton(
                     onPressed: busy ? null : login,
                     child: busy
-                        ? const SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(strokeWidth: 3),
-                          )
+                        ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 3))
                         : const Text('ENTRAR'),
                   ),
                 ),
@@ -230,7 +586,7 @@ class _LoginState extends State<LoginPage> {
 
 /// Reinicia el contador con cada toque. El bloqueo no modifica ninguna cuenta.
 /// Envuelve al Navigator completo para ver los toques de todas las pantallas,
-/// hojas y diálogos.
+/// hojas y diálogos. El tiempo lo dicta la configuración del servidor.
 class IdleGuard extends StatefulWidget {
   const IdleGuard({super.key, required this.child, required this.onLock});
   final Widget child;
@@ -267,7 +623,7 @@ class _IdleGuardState extends State<IdleGuard> with WidgetsBindingObserver {
 
   void _reset() {
     _timer?.cancel();
-    _timer = Timer(const Duration(seconds: idleSeconds), _lock);
+    _timer = Timer(Duration(seconds: api.inactividadSeg), _lock);
   }
 
   Future<void> _lock() async {
@@ -289,6 +645,62 @@ class _IdleGuardState extends State<IdleGuard> with WidgetsBindingObserver {
   );
 }
 
+/// AUTORIZACIÓN DE SUPERVISOR. Quien ya puede autorizar confirma con un toque;
+/// el resto necesita el PIN de un supervisor. Devuelve null si se cancela.
+Future<({String pin, String motivo})?> pedirAutorizacion(BuildContext context, String titulo, String detalle) {
+  var pin = '', motivo = '';
+  const motivos = ['Error al tomar la orden', 'El cliente cambió de idea', 'Producto agotado'];
+  return showDialog<({String pin, String motivo})>(
+    context: context,
+    builder: (c) => StatefulBuilder(
+      builder: (c, set) => AlertDialog(
+        title: Text(api.puedeAutorizar ? titulo : 'AUTORIZACIÓN DE SUPERVISOR'),
+        content: SizedBox(
+          width: 340,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(api.puedeAutorizar ? detalle : '$titulo: $detalle', style: const TextStyle(fontWeight: FontWeight.bold)),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final m in motivos)
+                      ChoiceChip(
+                        label: Text(m),
+                        selected: motivo == m,
+                        onSelected: (_) => set(() => motivo = motivo == m ? '' : m),
+                      ),
+                  ],
+                ),
+                if (!api.puedeAutorizar) ...[
+                  const SizedBox(height: 12),
+                  const Text('PIN del supervisor', style: TextStyle(color: Colors.white70)),
+                  PinPad(
+                    pin: pin,
+                    onChanged: (v) => set(() => pin = v),
+                    onOk: () => Navigator.pop(c, (pin: pin, motivo: motivo)),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('No cancelar')),
+          if (api.puedeAutorizar)
+            FilledButton(
+              onPressed: () => Navigator.pop(c, (pin: '', motivo: motivo)),
+              child: const Text('Confirmar'),
+            ),
+        ],
+      ),
+    ),
+  );
+}
+
 class TablesPage extends StatefulWidget {
   const TablesPage({super.key});
   @override
@@ -298,16 +710,15 @@ class TablesPage extends StatefulWidget {
 class _TablesState extends State<TablesPage> {
   String filter = 'Todas', error = '';
   bool loading = true;
-  List<Mesa> mesas = [];
-  List<Product> products = [];
-  Map<String, dynamic> seen = {};
+  Estado estado = const Estado([], [], []);
+  String vistas = '';
   Timer? poll;
 
   @override
   void initState() {
     super.initState();
     load();
-    poll = Timer.periodic(const Duration(seconds: 15), (_) => check());
+    poll = Timer.periodic(const Duration(seconds: 5), (_) => check());
   }
 
   @override
@@ -316,102 +727,147 @@ class _TablesState extends State<TablesPage> {
     super.dispose();
   }
 
-  List<Mesa> sorted(Map<int, Mesa> m) =>
-      m.values.where((x) => x.esMesa).toList()
-        ..sort((a, b) => a.numero.compareTo(b.numero));
+  void snack(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
 
-  Future<void> load() async {
-    setState(() {
-      loading = true;
-      error = '';
-    });
-    try {
-      try {
-        await api.cargarConfig();
-      } on ApiException catch (e) {
-        if (e.code == 401) rethrow;
-      }
-      final p = await api.productos(), m = await api.mesas();
-      if (!mounted) return;
+  Future<void> load({bool silencioso = false}) async {
+    if (!silencioso) {
       setState(() {
-        products = p;
-        mesas = sorted(m);
+        loading = true;
+        error = '';
       });
+    }
+    try {
+      final e = await api.estado();
+      if (mounted) {
+        setState(() {
+          estado = e;
+          error = '';
+        });
+      }
     } catch (e) {
-      if (mounted) setState(() => error = errorText(e));
+      if (mounted && !silencioso) setState(() => error = errorText(e));
     } finally {
       if (mounted) setState(() => loading = false);
     }
   }
 
-  /// Sondeo: solo vuelve a pedir la tabla cuyo contador cambió.
+  /// Sondeo: solo vuelve a pedir la pantalla si algo cambió en el servidor.
   Future<void> check() async {
     final state = WidgetsBinding.instance.lifecycleState;
-    if (loading || (state != null && state != AppLifecycleState.resumed)) {
-      return;
-    }
+    if (loading || !api.loggedIn || (state != null && state != AppLifecycleState.resumed)) return;
     try {
-      final now = await api.cambios();
-      if (now['mesas'] != seen['mesas']) {
-        final m = await api.mesas();
-        if (mounted) setState(() => mesas = sorted(m));
+      final c = await api.cambios();
+      final ahora = '${c['mesas']}|${c['inventario']}|${c['config']}';
+      if (ahora != vistas) {
+        vistas = ahora;
+        await load(silencioso: true);
       }
-      if (now['inventario'] != seen['inventario']) {
-        final p = await api.productos();
-        if (mounted) setState(() => products = p);
-      }
-      seen = now;
     } catch (e) {
       errorText(e);
     }
   }
 
-  Future<void> open(Mesa t) async {
+  Future<void> open(MesaPos t, {Orden? orden}) async {
     await Navigator.push(
       context,
-      MaterialPageRoute(
-        builder: (_) => InvoicePage(mesa: t, products: products),
+      MaterialPageRoute(builder: (_) => OrderPage(mesa: t, estado: estado, inicial: orden)),
+    );
+    if (mounted) await load(silencioso: true);
+  }
+
+  Future<void> nuevaMesa() async {
+    final nombre = TextEditingController();
+    final tipo = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Nueva mesa'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Se agrega al plano del local con el número que sigue. Caja también la verá.'),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nombre,
+              maxLength: 24,
+              textCapitalization: TextCapitalization.words,
+              decoration: campo('Nombre (opcional): VIP, Terraza…', Icons.label_outline),
+            ),
+          ],
+        ),
+        actions: [
+          OutlinedButton(onPressed: () => Navigator.pop(c, 'silla'), child: const Text('SILLA DE BARRA')),
+          FilledButton(onPressed: () => Navigator.pop(c, 'mesa'), child: const Text('MESA')),
+        ],
       ),
     );
-    if (!mounted) return;
+    if (tipo == null || !mounted) return;
     try {
-      final m = await api.mesas();
-      if (mounted) setState(() => mesas = sorted(m));
+      final m = await api.crearMesa(tipo, nombre: nombre.text.trim());
+      if (!mounted) return;
+      snack('${m.etiqueta} creada');
+      await open(m);
     } catch (e) {
-      errorText(e);
+      if (mounted) snack(errorText(e));
+    }
+  }
+
+  Future<void> nuevoCliente() async {
+    final nombre = TextEditingController();
+    final n = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Cliente sin mesa'),
+        content: TextField(
+          controller: nombre,
+          autofocus: true,
+          maxLength: 40,
+          textCapitalization: TextCapitalization.words,
+          decoration: campo('Nombre del cliente', Icons.person_outline),
+          onSubmitted: (v) => Navigator.pop(c, v),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('Cancelar')),
+          FilledButton(onPressed: () => Navigator.pop(c, nombre.text), child: const Text('ABRIR CUENTA')),
+        ],
+      ),
+    );
+    if (n == null || n.trim().isEmpty || !mounted) return;
+    try {
+      final o = await api.crearCliente(n.trim());
+      if (mounted) await open(o.mesa, orden: o);
+    } catch (e) {
+      if (mounted) snack(errorText(e));
     }
   }
 
   @override
   Widget build(BuildContext c) {
-    final shown = mesas
-        .where((t) => filter == 'Todas' || label(t.abierta) == filter)
-        .toList();
+    final mesas = estado.mesas;
+    final shown = mesas.where((t) => switch (filter) {
+      'Mías' => t.meseraId == api.usuarioId && !t.libre,
+      'Libres' => t.libre,
+      _ => true,
+    }).toList();
     return Scaffold(
       appBar: AppBar(
         title: const Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              'MONACO BAR',
-              style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: 1.5),
-            ),
-            Text(
-              'MESERAS · SOLO ÓRDENES',
-              style: TextStyle(color: gold, fontSize: 10, letterSpacing: 1.2),
-            ),
+            Text('MONACO BAR', style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: 1.5)),
+            Text('POS TOUCH · SOLO ÓRDENES', style: TextStyle(color: gold, fontSize: 10, letterSpacing: 1.2)),
           ],
         ),
         actions: [
-          IconButton(
-            onPressed: loading ? null : load,
-            icon: const Icon(Icons.refresh),
-          ),
-          TextButton.icon(
-            onPressed: lockSession,
-            icon: const Icon(Icons.lock_outline),
-            label: const Text('SALIR / BLOQUEAR'),
+          IconButton(onPressed: loading ? null : load, icon: const Icon(Icons.refresh)),
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: FilledButton.icon(
+              onPressed: lockSession,
+              style: FilledButton.styleFrom(backgroundColor: red.withValues(alpha: .25), foregroundColor: Colors.white),
+              icon: const Icon(Icons.lock_outline),
+              label: const Text('BLOQUEAR'),
+            ),
           ),
         ],
       ),
@@ -420,65 +876,62 @@ class _TablesState extends State<TablesPage> {
           Container(
             margin: const EdgeInsets.fromLTRB(16, 6, 16, 0),
             padding: const EdgeInsets.all(11),
-            decoration: BoxDecoration(
-              color: const Color(0xff223440),
-              borderRadius: BorderRadius.circular(12),
-            ),
+            decoration: BoxDecoration(color: const Color(0xff223440), borderRadius: BorderRadius.circular(12)),
             child: Row(
               children: [
                 const Icon(Icons.badge_outlined, color: gold),
                 const SizedBox(width: 9),
                 Expanded(
                   child: Text(
-                    'Turno de ${api.nombre}',
+                    'Te damos la bienvenida, ${api.nombre}',
                     style: const TextStyle(fontWeight: FontWeight.bold),
                   ),
                 ),
-                const Text(
-                  'EN TURNO',
-                  style: TextStyle(
-                    color: gold,
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                  ),
+                Text(
+                  api.rol.toUpperCase(),
+                  style: const TextStyle(color: gold, fontSize: 11, fontWeight: FontWeight.bold),
                 ),
               ],
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(18, 12, 18, 5),
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
             child: Row(
               children: [
-                const Expanded(
-                  child: Text(
-                    'Plano de mesas',
-                    style: TextStyle(fontSize: 23, fontWeight: FontWeight.bold),
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: nuevoCliente,
+                    icon: const Icon(Icons.person_add_alt),
+                    label: const Text('CLIENTE SIN MESA'),
                   ),
                 ),
-                Text(
-                  '${mesas.where((t) => t.abierta).length} activas',
-                  style: const TextStyle(color: gold),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: nuevaMesa,
+                    icon: const Icon(Icons.add),
+                    label: const Text('NUEVA MESA'),
+                  ),
                 ),
               ],
             ),
           ),
           SizedBox(
-            height: 38,
+            height: 46,
             child: ListView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16),
-              children: ['Todas', 'Abierta', 'Libre']
-                  .map(
-                    (s) => Padding(
-                      padding: const EdgeInsets.only(right: 7),
-                      child: ChoiceChip(
-                        label: Text(s),
-                        selected: filter == s,
-                        onSelected: (_) => setState(() => filter = s),
-                      ),
+              children: [
+                for (final s in const ['Todas', 'Mías', 'Libres'])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 7),
+                    child: ChoiceChip(
+                      label: Text(s),
+                      selected: filter == s,
+                      onSelected: (_) => setState(() => filter = s),
                     ),
-                  )
-                  .toList(),
+                  ),
+              ],
             ),
           ),
           Expanded(
@@ -491,42 +944,35 @@ class _TablesState extends State<TablesPage> {
                       children: [
                         Padding(
                           padding: const EdgeInsets.all(24),
-                          child: Text(
-                            error,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(color: red),
-                          ),
+                          child: Text(error, textAlign: TextAlign.center, style: const TextStyle(color: red)),
                         ),
-                        FilledButton(
-                          onPressed: load,
-                          child: const Text('REINTENTAR'),
-                        ),
+                        FilledButton(onPressed: load, child: const Text('REINTENTAR')),
                       ],
                     ),
                   )
-                : mesas.isEmpty
-                ? const Center(
+                : shown.isEmpty
+                ? Center(
                     child: Padding(
-                      padding: EdgeInsets.all(24),
+                      padding: const EdgeInsets.all(24),
                       child: Text(
-                        'Este local no tiene mesas guardadas. Crea el plano en la pantalla web.',
+                        mesas.isEmpty
+                            ? 'Este local todavía no tiene mesas. Crea la primera con NUEVA MESA, o ábrele cuenta a un CLIENTE SIN MESA.'
+                            : 'No hay nada en "$filter".',
                         textAlign: TextAlign.center,
-                        style: TextStyle(color: Colors.white54),
+                        style: const TextStyle(color: Colors.white54),
                       ),
                     ),
                   )
                 : GridView.builder(
                     padding: const EdgeInsets.fromLTRB(16, 7, 16, 13),
-                    gridDelegate:
-                        const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 170,
-                          mainAxisExtent: 128,
-                          crossAxisSpacing: 9,
-                          mainAxisSpacing: 9,
-                        ),
+                    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 190,
+                      mainAxisExtent: 132,
+                      crossAxisSpacing: 9,
+                      mainAxisSpacing: 9,
+                    ),
                     itemCount: shown.length,
-                    itemBuilder: (_, i) =>
-                        TableTile(shown[i], () => open(shown[i])),
+                    itemBuilder: (_, i) => TableTile(shown[i], () => open(shown[i])),
                   ),
           ),
         ],
@@ -535,70 +981,65 @@ class _TablesState extends State<TablesPage> {
   }
 }
 
-String label(bool abierta) => abierta ? 'Abierta' : 'Libre';
-Color color(bool abierta) => abierta ? blue : green;
-
 class TableTile extends StatelessWidget {
   const TableTile(this.t, this.tap, {super.key});
-  final Mesa t;
+  final MesaPos t;
   final VoidCallback tap;
   @override
   Widget build(BuildContext c) {
-    final x = color(t.abierta);
+    final x = estadoColor(t.estado);
     return Material(
-      color: panel,
+      color: t.libre ? panel : Color.alphaBlend(x.withValues(alpha: .10), panel),
       borderRadius: BorderRadius.circular(14),
       child: InkWell(
         onTap: tap,
         borderRadius: BorderRadius.circular(14),
         child: Container(
-          padding: const EdgeInsets.all(8),
+          padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: x.withValues(alpha: .75)),
+            border: Border.all(color: x.withValues(alpha: .8), width: 1.5),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
-                  Icon(Icons.table_restaurant, color: x, size: 20),
+                  Icon(t.esCliente ? Icons.person_outline : Icons.table_restaurant, color: x, size: 20),
+                  const SizedBox(width: 6),
+                  if (t.esCliente)
+                    const Text('SIN MESA', style: TextStyle(fontSize: 10, color: Colors.white60, letterSpacing: 1)),
                   const Spacer(),
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(color: x, shape: BoxShape.circle),
-                  ),
+                  if (api.tieneBorrador(t.id))
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(color: amber, borderRadius: BorderRadius.circular(9)),
+                      child: const Text(
+                        'SIN ENVIAR',
+                        style: TextStyle(fontSize: 9, color: navy, fontWeight: FontWeight.bold),
+                      ),
+                    ),
                 ],
               ),
               const Spacer(),
-              const Text(
-                'MESA',
-                style: TextStyle(
-                  fontSize: 10,
-                  color: Colors.white60,
-                  letterSpacing: 1,
-                ),
-              ),
               Text(
-                qtyText(t.numero),
-                style: const TextStyle(
-                  fontSize: 32,
-                  height: 1,
-                  fontWeight: FontWeight.w900,
-                ),
-              ),
-              const SizedBox(height: 5),
-              Text(
-                t.abierta ? money(t.total(api.itbisRate)) : 'TOCAR PARA ABRIR',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: x,
-                  fontWeight: FontWeight.bold,
-                ),
-                maxLines: 1,
+                t.etiqueta,
+                style: TextStyle(fontSize: t.esCliente ? 18 : 22, height: 1.1, fontWeight: FontWeight.w900),
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
+              const SizedBox(height: 4),
+              Text(
+                estadoLabel(t.estado),
+                style: TextStyle(fontSize: 10, color: x, fontWeight: FontWeight.bold, letterSpacing: .5),
+              ),
+              if (t.total > 0)
+                Text(
+                  '${money(t.total)}${t.meseraNombre.isEmpty ? '' : ' · ${t.meseraNombre}'}',
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
             ],
           ),
         ),
@@ -607,294 +1048,684 @@ class TableTile extends StatelessWidget {
   }
 }
 
-class InvoicePage extends StatefulWidget {
-  const InvoicePage({super.key, required this.mesa, required this.products});
-  final Mesa mesa;
-  final List<Product> products;
+class OrderPage extends StatefulWidget {
+  const OrderPage({super.key, required this.mesa, required this.estado, this.inicial});
+  final MesaPos mesa;
+  final Estado estado;
+  final Orden? inicial;
   @override
-  State<InvoicePage> createState() => _InvoiceState();
+  State<OrderPage> createState() => _OrderState();
 }
 
-class _InvoiceState extends State<InvoicePage> {
+class _OrderState extends State<OrderPage> {
   String cat = 'Todos', search = '';
-  late Mesa mesa = widget.mesa;
-  late Object? clienteId = mesa.clientes.first['id'];
-  final pending = <Line>[];
+  Orden? orden;
+  int? puestoId;
   bool busy = false;
+  // La misma lista que guarda `api`: por eso sobrevive al bloqueo.
+  late final List<Borrador> pending = api.borradorDe(widget.mesa.id);
 
-  Map<String, dynamic> get cliente => mesa.cliente(clienteId)!;
-  int get pendingCount => pending.fold<int>(0, (s, l) => s + l.qty.toInt());
-  double get total => [
-    ...Mesa.lineas(cliente),
-    ...pending,
-  ].fold<double>(0, (s, l) => s + l.net + l.tax(api.itbisRate));
+  int get mesaId => widget.mesa.id;
+  String get etiqueta => orden?.mesa.etiqueta ?? widget.mesa.etiqueta;
+  Puesto? get puesto {
+    final o = orden;
+    if (o == null || o.puestos.isEmpty) return null;
+    return o.puestos.where((p) => p.id == puestoId).firstOrNull ?? o.puestos.first;
+  }
 
-  void snack(String text) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  int get pendingCount => pending.fold<int>(0, (s, l) => s + l.cantidad);
 
-  void add(Product p) => setState(() {
-    final l = pending
-        .where((x) => x.name == p.name && x.ml == p.ml)
-        .firstOrNull;
-    if (l == null) {
-      pending.add(Line.of(p));
-    } else {
-      l.qty++;
-    }
-  });
+  @override
+  void initState() {
+    super.initState();
+    orden = widget.inicial;
+    if (orden == null) cargar();
+  }
 
-  /// Vuelve a leer la mesa antes de escribir para no pisar lo que caja u otra
-  /// mesera hayan cambiado mientras tanto.
-  Future<void> send() async {
-    if (busy || pending.isEmpty) return;
-    setState(() => busy = true);
+  void snack(String text) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  Future<void> cargar() async {
     try {
-      final fresh = (await api.mesas())[mesa.id];
-      if (fresh == null) {
-        throw const ApiException(409, 'Esta mesa ya no existe en el plano.');
-      }
-      if (!fresh.agregar(clienteId, pending)) {
-        if (mounted) {
-          setState(() {
-            mesa = fresh;
-            clienteId = fresh.clientes.first['id'];
-          });
-        }
-        throw const ApiException(
-          409,
-          'Ese puesto ya fue cobrado o movido. Revisa la cuenta y envía otra vez.',
-        );
-      }
-      await api.guardarMesa(fresh);
-      if (!mounted) return;
-      setState(() {
-        mesa = fresh;
-        pending.clear();
-      });
-      snack('Orden añadida a la cuenta de la mesa ${qtyText(mesa.numero)}');
+      final o = await api.orden(mesaId);
+      if (mounted) setState(() => orden = o);
     } catch (e) {
       if (mounted) snack(errorText(e));
+    }
+  }
+
+  /// Corre una operación contra el servidor, una a la vez. Devuelve si salió bien.
+  Future<bool> hacer(Future<void> Function() f) async {
+    if (busy) return false;
+    setState(() => busy = true);
+    try {
+      await f();
+      return true;
+    } on ApiException catch (e) {
+      if (mounted) snack(errorText(e));
+      // La cuenta cambió por debajo: se trae lo que hay ahora.
+      if (e.codigo == 'cambio' || e.codigo == 'catalogo') await cargar();
+      return false;
+    } catch (e) {
+      if (mounted) snack(errorText(e));
+      return false;
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
-  Future<void> leave() async {
-    final ok = await showDialog<bool>(
+  void add(Producto p) => setState(() {
+    final l = pending.where((x) => x.producto.id == p.id && x.nota.isEmpty).firstOrNull;
+    if (l == null) {
+      pending.add(Borrador(p));
+    } else {
+      l.cantidad++;
+    }
+  });
+
+  Future<void> send() async {
+    if (busy || pending.isEmpty) return;
+    var reabrir = false;
+    if (orden?.pendienteDeCobro ?? false) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (c) => AlertDialog(
+          title: const Text('Cuenta pendiente de cobro'),
+          content: const Text(
+            'Esta cuenta ya pidió cobro. Si agregas productos vuelve a quedar ABIERTA y habrá que solicitar el cobro otra vez.',
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('No agregar')),
+            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('Agregar igual')),
+          ],
+        ),
+      );
+      if (ok != true) return;
+      reabrir = true;
+    }
+    final ok = await hacer(() async {
+      final o = await api.enviar(mesaId, puesto?.id, List.of(pending), reabrir: reabrir);
+      pending.clear();
+      orden = o;
+    });
+    if (ok && mounted) {
+      snack('Orden enviada · $etiqueta');
+      Navigator.pop(context); // Enviar y seguir atendiendo.
+    }
+  }
+
+  Future<void> nota(Borrador l) async {
+    const rapidas = ['Sin hielo', 'Poco azúcar', 'Bien frío', 'Para llevar', 'Sin limón'];
+    final texto = TextEditingController(text: l.nota);
+    final n = await showDialog<String>(
       context: context,
       builder: (c) => AlertDialog(
-        title: const Text('Hay productos sin enviar'),
-        content: const Text(
-          'Si sales ahora se pierden los productos que no enviaste.',
+        title: Text('Nota · ${l.producto.nombre}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final r in rapidas) ActionChip(label: Text(r), onPressed: () => Navigator.pop(c, r)),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: texto,
+              maxLength: 80,
+              decoration: campo('Otra indicación', Icons.edit_note),
+              onSubmitted: (v) => Navigator.pop(c, v),
+            ),
+          ],
         ),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(c, false),
-            child: const Text('Seguir aquí'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(c, true),
-            child: const Text('Salir sin enviar'),
-          ),
+          TextButton(onPressed: () => Navigator.pop(c, ''), child: const Text('Quitar nota')),
+          FilledButton(onPressed: () => Navigator.pop(c, texto.text), child: const Text('Guardar')),
         ],
       ),
     );
-    if (ok == true && mounted) {
-      setState(pending.clear);
+    if (n != null && mounted) setState(() => l.nota = n.trim());
+  }
+
+  /// Quitar algo que ya se envió no es un toque más: lo permite un supervisor.
+  Future<void> cancelar(LineaOrden l) async {
+    final p = puesto;
+    if (p == null) return;
+    var cuantas = l.cantidad.toInt();
+    if (cuantas > 1) {
+      final elegido = await showDialog<int>(
+        context: context,
+        builder: (c) => SimpleDialog(
+          title: Text('Cancelar ${l.nombre}'),
+          children: [
+            SimpleDialogOption(onPressed: () => Navigator.pop(c, 1), child: const Text('Quitar 1')),
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(c, cuantas),
+              child: Text('Eliminar los $cuantas'),
+            ),
+          ],
+        ),
+      );
+      if (elegido == null || !mounted) return;
+      cuantas = elegido;
+    }
+    final a = await pedirAutorizacion(context, 'Cancelar producto enviado', '$cuantas × ${l.nombre}');
+    if (a == null) return;
+    final vacia = orden?.puestos.fold<int>(0, (s, x) => s + x.lineas.length) == 1 && cuantas == l.cantidad;
+    final ok = await hacer(() async => orden = await api.cancelar(mesaId, p.id, l, cuantas, a.pin, a.motivo));
+    if (!ok || !mounted) return;
+    snack('Cancelado: $cuantas × ${l.nombre}');
+    // La cuenta de un cliente sin mesa desaparece al quedarse vacía.
+    if (vacia && widget.mesa.esCliente) Navigator.pop(context);
+  }
+
+  Future<void> anular() async {
+    final a = await pedirAutorizacion(context, 'Anular la orden completa', '$etiqueta · ${money(orden?.total ?? 0)}');
+    if (a == null) return;
+    final ok = await hacer(() => api.anular(mesaId, a.pin, a.motivo));
+    if (ok && mounted) {
+      snack('Orden anulada · $etiqueta');
       Navigator.pop(context);
     }
   }
 
-  InvoicePanel panelFor(VoidCallback onSend) => InvoicePanel(
-    title: mesa.etiqueta(cliente),
-    sent: Mesa.lineas(cliente),
-    pending: pending,
-    busy: busy,
-    changed: () => setState(() {}),
-    send: onSend,
+  /// Ponerle nombre a la mesa ("VIP"), o corregir el de un cliente sin mesa.
+  Future<void> ponerNombre() async {
+    final m = orden?.mesa ?? widget.mesa;
+    final texto = TextEditingController(text: m.esCliente ? m.etiqueta : m.nombre);
+    final n = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(m.esCliente ? 'Nombre del cliente' : 'Nombre de la mesa ${m.numero}'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (!m.esCliente)
+              Text(
+                'Con nombre, así se verá aquí, en caja y en la factura. Sin nombre vuelve a ser "Mesa ${m.numero}".',
+                style: const TextStyle(color: Colors.white70),
+              ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: texto,
+              autofocus: true,
+              maxLength: m.esCliente ? 40 : 24,
+              textCapitalization: TextCapitalization.words,
+              decoration: campo(m.esCliente ? 'Nombre del cliente' : 'VIP, Terraza, Cumpleaños…', Icons.label_outline),
+              onSubmitted: (v) => Navigator.pop(c, v),
+            ),
+          ],
+        ),
+        actions: [
+          if (!m.esCliente) TextButton(onPressed: () => Navigator.pop(c, ''), child: const Text('Quitar nombre')),
+          FilledButton(onPressed: () => Navigator.pop(c, texto.text), child: const Text('Guardar')),
+        ],
+      ),
+    );
+    if (n == null || !mounted) return;
+    if (m.esCliente && n.trim().isEmpty) return;
+    final ok = await hacer(() async => orden = await api.renombrar(mesaId, n.trim()));
+    if (ok && mounted) snack('Ahora se llama $etiqueta');
+  }
+
+  bool faltaEnviar() {
+    if (pending.isEmpty) return false;
+    snack('Envía primero los productos que faltan.');
+    return true;
+  }
+
+  Future<void> solicitarCobro() async {
+    if (faltaEnviar()) return;
+    final ok = await hacer(() async => orden = await api.solicitarCobro(mesaId));
+    if (ok && mounted) {
+      snack('Cobro solicitado · $etiqueta · ${money(orden?.total ?? 0)}');
+      Navigator.pop(context);
+    }
+  }
+
+  /// CREAR FACTURA: la prepara y la muestra. No cobra; eso es de caja.
+  Future<void> crearFactura() async {
+    if (faltaEnviar()) return;
+    if (!await hacer(() async => orden = await api.factura(mesaId)) || !mounted) return;
+    final o = orden!;
+    final pedir = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('Factura · ${o.mesa.etiqueta}'),
+        content: SizedBox(
+          width: 360,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'Factura preparada. Todavía NO está pagada: el cobro lo registra caja.',
+                  style: TextStyle(color: Colors.white70),
+                ),
+                const Divider(),
+                for (final l in o.puestos.expand((p) => p.lineas))
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(
+                      children: [
+                        Expanded(child: Text('${qtyText(l.cantidad)}x ${l.nombre}')),
+                        Text(money(l.neto)),
+                      ],
+                    ),
+                  ),
+                const Divider(),
+                importe('SUBTOTAL', o.subtotal),
+                importe('IMPUESTOS', o.itbis),
+                Row(
+                  children: [
+                    const Text('TOTAL', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const Spacer(),
+                    Text(
+                      money(o.total),
+                      style: const TextStyle(color: gold, fontSize: 22, fontWeight: FontWeight.w900),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cerrar')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('SOLICITAR COBRO')),
+        ],
+      ),
+    );
+    if (pedir == true && mounted) await solicitarCobro();
+  }
+
+  Future<void> cambiarMesa() async {
+    final libres = widget.estado.mesas
+        .where((m) => m.libre && m.tipo != 'billar' && !m.esCliente && m.id != mesaId)
+        .toList();
+    final destino = await showDialog<MesaPos>(
+      context: context,
+      builder: (c) => SimpleDialog(
+        title: Text('Pasar $etiqueta a…'),
+        children: libres.isEmpty
+            ? [const Padding(padding: EdgeInsets.all(24), child: Text('No hay mesas libres.'))]
+            : [
+                for (final m in libres)
+                  SimpleDialogOption(onPressed: () => Navigator.pop(c, m), child: Text(m.etiqueta)),
+              ],
+      ),
+    );
+    if (destino == null) return;
+    final ok = await hacer(() async {
+      await api.mover(mesaId, destino.id);
+      // Lo que estaba sin enviar se va con la cuenta.
+      api.borradorDe(destino.id).addAll(pending);
+      pending.clear();
+    });
+    if (ok && mounted) {
+      snack('Cuenta pasada a ${destino.etiqueta}');
+      Navigator.pop(context);
+    }
+  }
+
+  static Widget importe(String name, double n) => Row(
+    children: [
+      Text(name, style: const TextStyle(color: Colors.white60)),
+      const Spacer(),
+      Text(money(n), style: const TextStyle(color: Colors.white60)),
+    ],
+  );
+
+  Widget cuenta({VoidCallback? cerrar}) {
+    final o = orden;
+    final sent = puesto?.lineas ?? const <LineaOrden>[];
+    final sub = (o?.subtotal ?? 0) + pending.fold<double>(0, (s, l) => s + l.neto);
+    final tax = (o?.itbis ?? 0) + pending.fold<double>(0, (s, l) => s + l.itbisCon(api.itbisRate));
+    final enviado = o?.tieneEnviado ?? false;
+    void y(Future<void> Function() f) {
+      cerrar?.call();
+      f();
+    }
+
+    return Container(
+      color: panel,
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    enviado && o?.mesa.orden != null ? 'ORDEN #${o!.mesa.orden}' : 'ORDEN NUEVA',
+                    style: const TextStyle(fontWeight: FontWeight.w900, letterSpacing: 1),
+                  ),
+                ),
+                Text(
+                  enviado ? estadoLabel(o!.mesa.estado) : 'LIBRE',
+                  style: TextStyle(
+                    color: estadoColor(enviado ? o!.mesa.estado : 'libre'),
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: o == null
+                ? const Center(child: CircularProgressIndicator(color: gold))
+                : sent.isEmpty && pending.isEmpty
+                ? const Center(
+                    child: Text('Toca un producto para agregarlo', style: TextStyle(color: Colors.white54)),
+                  )
+                : ListView(
+                    padding: const EdgeInsets.all(12),
+                    children: [
+                      for (final l in sent) sentLine(l),
+                      for (final l in pending) pendingLine(l),
+                    ],
+                  ),
+          ),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: const BoxDecoration(border: Border(top: BorderSide(color: Color(0xff334954)))),
+            child: Column(
+              children: [
+                importe('SUBTOTAL', sub),
+                importe('IMPUESTOS', tax),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    const Text('TOTAL', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const Spacer(),
+                    Text(
+                      money(sub + tax),
+                      style: const TextStyle(color: gold, fontSize: 23, fontWeight: FontWeight.w900),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  height: 62,
+                  child: FilledButton.icon(
+                    onPressed: busy || pending.isEmpty ? null : () => y(send),
+                    icon: const Icon(Icons.send),
+                    label: Text(busy ? 'ENVIANDO…' : 'ENVIAR ORDEN', style: const TextStyle(fontSize: 18)),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: busy || !enviado ? null : () => y(crearFactura),
+                        child: const Text('CREAR FACTURA', textAlign: TextAlign.center),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: busy || !enviado || (o?.pendienteDeCobro ?? false) ? null : () => y(solicitarCobro),
+                        style: OutlinedButton.styleFrom(foregroundColor: gold),
+                        child: const Text('SOLICITAR COBRO', textAlign: TextAlign.center),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget sentLine(LineaOrden l) => InkWell(
+    onTap: busy ? null : () => cancelar(l),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(vertical: 9),
+      child: Row(
+        children: [
+          const Icon(Icons.check_circle, color: green, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${qtyText(l.cantidad)} × ${l.nombre}'),
+                if (l.nota.isNotEmpty) Text(l.nota, style: const TextStyle(color: amber, fontSize: 12)),
+              ],
+            ),
+          ),
+          Text(money(l.neto), style: const TextStyle(color: gold)),
+          const SizedBox(width: 6),
+          const Icon(Icons.remove_circle_outline, color: Colors.white38, size: 20),
+        ],
+      ),
+    ),
+  );
+
+  Widget pendingLine(Borrador l) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      const Divider(),
+      Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(l.producto.nombre, style: const TextStyle(fontWeight: FontWeight.bold)),
+                if (l.nota.isNotEmpty) Text(l.nota, style: const TextStyle(color: amber, fontSize: 12)),
+              ],
+            ),
+          ),
+          Text(money(l.neto), style: const TextStyle(color: gold)),
+        ],
+      ),
+      Row(
+        children: [
+          IconButton(
+            iconSize: 30,
+            onPressed: l.cantidad <= 1 ? null : () => setState(() => l.cantidad--),
+            icon: const Icon(Icons.remove_circle_outline),
+          ),
+          Text('${l.cantidad}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 18)),
+          IconButton(
+            iconSize: 30,
+            onPressed: () => setState(() => l.cantidad++),
+            icon: const Icon(Icons.add_circle_outline),
+          ),
+          TextButton.icon(
+            onPressed: () => nota(l),
+            icon: const Icon(Icons.edit_note),
+            label: const Text('NOTA'),
+          ),
+          const Spacer(),
+          IconButton(
+            iconSize: 28,
+            onPressed: () => setState(() => pending.remove(l)),
+            icon: const Icon(Icons.delete_outline, color: red),
+          ),
+        ],
+      ),
+    ],
   );
 
   void sheet() => showModalBottomSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (c) => FractionallySizedBox(
-      heightFactor: .88,
-      child: panelFor(() {
-        Navigator.pop(c);
-        send();
-      }),
+    builder: (c) => StatefulBuilder(
+      builder: (c, set) => FractionallySizedBox(
+        heightFactor: .9,
+        // Lo que se toca dentro de la hoja también cambia esta pantalla.
+        child: Listener(
+          onPointerUp: (_) => Future.microtask(() {
+            if (c.mounted) set(() {});
+          }),
+          child: cuenta(cerrar: () => Navigator.pop(c)),
+        ),
+      ),
     ),
-  );
+  ).then((_) {
+    if (mounted) setState(() {});
+  });
 
   @override
   Widget build(BuildContext c) {
-    final cats = [
-      'Todos',
-      ...{for (final p in widget.products) p.category}.toList()..sort(),
-    ];
-    final list = widget.products
-        .where(
-          (p) =>
-              (cat == 'Todos' || p.category == cat) &&
-              p.name.toLowerCase().contains(search.toLowerCase()),
-        )
+    final productos = widget.estado.productos;
+    final cats = ['Todos', ...widget.estado.categorias];
+    final list = productos
+        .where((p) => (cat == 'Todos' || p.categoria == cat) && p.nombre.toLowerCase().contains(search.toLowerCase()))
         .toList();
-    return PopScope(
-      canPop: pending.isEmpty,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) leave();
-      },
-      child: Scaffold(
-        appBar: AppBar(
-          title: Text(
-            'Mesa ${qtyText(mesa.numero)} · ${mesa.etiqueta(cliente)}',
-            style: const TextStyle(fontWeight: FontWeight.w800),
-          ),
-          actions: [
-            IconButton(
-              onPressed: sheet,
-              icon: Badge(
-                isLabelVisible: pending.isNotEmpty,
-                label: Text('$pendingCount'),
-                child: const Icon(Icons.receipt_long),
-              ),
+    final o = orden;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(etiqueta, style: const TextStyle(fontWeight: FontWeight.w800)),
+        actions: [
+          IconButton(
+            onPressed: sheet,
+            icon: Badge(
+              isLabelVisible: pending.isNotEmpty,
+              label: Text('$pendingCount'),
+              child: const Icon(Icons.receipt_long),
             ),
-          ],
-        ),
-        body: LayoutBuilder(
-          builder: (c, b) {
-            final wide = b.maxWidth > 850;
-            final menu = Column(
-              children: [
-                if (mesa.clientes.length > 1)
-                  SizedBox(
-                    height: 48,
-                    child: ListView(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-                      children: mesa.clientes
-                          .map(
-                            (x) => Padding(
-                              padding: const EdgeInsets.only(right: 7),
-                              child: ChoiceChip(
-                                avatar: const Icon(
-                                  Icons.person_outline,
-                                  size: 18,
-                                ),
-                                label: Text(mesa.etiqueta(x)),
-                                selected: x['id'] == clienteId,
-                                onSelected: (_) =>
-                                    setState(() => clienteId = x['id']),
-                              ),
-                            ),
-                          )
-                          .toList(),
-                    ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: TextField(
-                    onChanged: (v) => setState(() => search = v),
-                    decoration: InputDecoration(
-                      hintText: 'Buscar producto',
-                      prefixIcon: const Icon(Icons.search),
-                      filled: true,
-                      fillColor: panel,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                ),
+          ),
+          PopupMenuButton<String>(
+            onSelected: (v) => switch (v) {
+              'nombre' => ponerNombre(),
+              'mover' => cambiarMesa(),
+              _ => anular(),
+            },
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'nombre', child: Text('Poner nombre')),
+              PopupMenuItem(value: 'mover', enabled: o?.tieneEnviado ?? false, child: const Text('Cambiar de mesa')),
+              PopupMenuItem(value: 'anular', enabled: o?.tieneEnviado ?? false, child: const Text('Anular la orden')),
+            ],
+          ),
+        ],
+      ),
+      body: LayoutBuilder(
+        builder: (c, b) {
+          final wide = b.maxWidth > 850;
+          final menu = Column(
+            children: [
+              if (o != null && o.puestos.length > 1)
                 SizedBox(
-                  height: 42,
+                  height: 52,
                   child: ListView(
                     scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    children: cats
-                        .map(
-                          (x) => Padding(
-                            padding: const EdgeInsets.only(right: 7),
-                            child: ChoiceChip(
-                              label: Text(x),
-                              selected: cat == x,
-                              onSelected: (_) => setState(() => cat = x),
-                            ),
+                    padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                    children: [
+                      for (final x in o.puestos)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 7),
+                          child: ChoiceChip(
+                            avatar: const Icon(Icons.person_outline, size: 18),
+                            label: Text(x.nombre),
+                            selected: x.id == puesto?.id,
+                            onSelected: (_) => setState(() => puestoId = x.id),
                           ),
-                        )
-                        .toList(),
-                  ),
-                ),
-                Expanded(
-                  child: GridView.builder(
-                    padding: const EdgeInsets.all(14),
-                    gridDelegate:
-                        const SliverGridDelegateWithMaxCrossAxisExtent(
-                          maxCrossAxisExtent: 180,
-                          mainAxisExtent: 128,
-                          mainAxisSpacing: 10,
-                          crossAxisSpacing: 10,
                         ),
-                    itemCount: list.length,
-                    itemBuilder: (_, i) =>
-                        ProductTile(list[i], () => add(list[i])),
+                    ],
                   ),
                 ),
-              ],
-            );
-            return wide
-                ? Row(
-                    children: [
-                      Expanded(child: menu),
-                      SizedBox(width: 360, child: panelFor(send)),
-                    ],
-                  )
-                : Column(
-                    children: [
-                      Expanded(child: menu),
-                      Material(
-                        color: const Color(0xff223440),
-                        child: InkWell(
-                          onTap: sheet,
-                          child: Padding(
-                            padding: const EdgeInsets.all(14),
-                            child: Row(
-                              children: [
-                                Badge(
-                                  isLabelVisible: pending.isNotEmpty,
-                                  label: Text('$pendingCount'),
-                                  child: const Icon(
-                                    Icons.receipt_long,
-                                    color: gold,
-                                  ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+                child: TextField(
+                  onChanged: (v) => setState(() => search = v),
+                  decoration: InputDecoration(
+                    hintText: 'Buscar producto',
+                    prefixIcon: const Icon(Icons.search),
+                    filled: true,
+                    fillColor: panel,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  ),
+                ),
+              ),
+              SizedBox(
+                height: 50,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 14),
+                  children: [
+                    for (final x in cats)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 7),
+                        child: ChoiceChip(
+                          label: Text(x.toUpperCase()),
+                          selected: cat == x,
+                          onSelected: (_) => setState(() => cat = x),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: GridView.builder(
+                  padding: const EdgeInsets.all(14),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 180,
+                    mainAxisExtent: 118,
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                  ),
+                  itemCount: list.length,
+                  itemBuilder: (_, i) => ProductTile(list[i], () => add(list[i])),
+                ),
+              ),
+            ],
+          );
+          return wide
+              ? Row(
+                  children: [
+                    Expanded(child: menu),
+                    SizedBox(width: 380, child: cuenta()),
+                  ],
+                )
+              : Column(
+                  children: [
+                    Expanded(child: menu),
+                    Material(
+                      color: const Color(0xff223440),
+                      child: InkWell(
+                        onTap: sheet,
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Row(
+                            children: [
+                              Badge(
+                                isLabelVisible: pending.isNotEmpty,
+                                label: Text('$pendingCount'),
+                                child: const Icon(Icons.receipt_long, color: gold),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  busy
+                                      ? 'Enviando…'
+                                      : pending.isEmpty
+                                      ? 'Ver la cuenta'
+                                      : '$pendingCount por enviar · toca para ENVIAR',
                                 ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    busy
-                                        ? 'Enviando…'
-                                        : '$pendingCount artículos por enviar',
-                                  ),
-                                ),
-                                Text(
-                                  money(total),
-                                  style: const TextStyle(
-                                    color: gold,
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ],
-                            ),
+                              ),
+                              Text(
+                                money((o?.total ?? 0) + pending.fold<double>(0, (s, l) => s + l.neto + l.itbisCon(api.itbisRate))),
+                                style: const TextStyle(color: gold, fontSize: 18, fontWeight: FontWeight.bold),
+                              ),
+                            ],
                           ),
                         ),
                       ),
-                    ],
-                  );
-          },
-        ),
+                    ),
+                  ],
+                );
+        },
       ),
     );
   }
@@ -902,7 +1733,7 @@ class _InvoiceState extends State<InvoicePage> {
 
 class ProductTile extends StatelessWidget {
   const ProductTile(this.p, this.tap, {super.key});
-  final Product p;
+  final Producto p;
   final VoidCallback tap;
   @override
   Widget build(BuildContext c) => Material(
@@ -918,222 +1749,26 @@ class ProductTile extends StatelessWidget {
           children: [
             Row(
               children: [
-                CircleAvatar(
-                  backgroundColor: gold.withValues(alpha: .15),
-                  child: Icon(iconFor(p.category), color: gold),
-                ),
+                Icon(iconFor(p.categoria), color: gold, size: 22),
                 const Spacer(),
-                if (p.outOfStock)
+                if (p.agotado)
                   const Text(
-                    'AGOTADO',
-                    style: TextStyle(
-                      color: red,
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
-                    ),
+                    'SIN EXISTENCIA',
+                    style: TextStyle(color: amber, fontSize: 9, fontWeight: FontWeight.bold),
                   ),
               ],
             ),
             const Spacer(),
             Text(
-              p.name,
-              style: const TextStyle(fontWeight: FontWeight.bold),
+              p.nombre,
+              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
-            Text(
-              money(p.price),
-              style: const TextStyle(color: gold, fontWeight: FontWeight.bold),
-            ),
+            Text(money(p.precio), style: const TextStyle(color: gold, fontWeight: FontWeight.bold)),
           ],
         ),
       ),
     ),
-  );
-}
-
-/// Cuenta de un puesto: lo que ya está en el servidor (solo lectura) y lo que
-/// falta por enviar.
-class InvoicePanel extends StatefulWidget {
-  const InvoicePanel({
-    super.key,
-    required this.title,
-    required this.sent,
-    required this.pending,
-    required this.busy,
-    required this.changed,
-    required this.send,
-  });
-  final String title;
-  final List<Line> sent, pending;
-  final bool busy;
-  final VoidCallback changed, send;
-  @override
-  State<InvoicePanel> createState() => _InvoicePanelState();
-}
-
-class _InvoicePanelState extends State<InvoicePanel> {
-  void edit(VoidCallback f) {
-    setState(f);
-    widget.changed();
-  }
-
-  @override
-  Widget build(BuildContext c) {
-    final all = [...widget.sent, ...widget.pending];
-    final sub = all.fold<double>(0, (s, l) => s + l.net),
-        tax = all.fold<double>(0, (s, l) => s + l.tax(api.itbisRate));
-    final count = widget.pending.fold<int>(0, (s, l) => s + l.qty.toInt());
-    return Container(
-      color: panel,
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    'CUENTA ABIERTA',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w900,
-                      letterSpacing: 1,
-                    ),
-                  ),
-                ),
-                Text(widget.title, style: const TextStyle(color: gold)),
-              ],
-            ),
-          ),
-          const Divider(height: 1),
-          Expanded(
-            child: all.isEmpty
-                ? const Center(
-                    child: Text(
-                      'Toca un producto para agregarlo',
-                      style: TextStyle(color: Colors.white54),
-                    ),
-                  )
-                : ListView(
-                    padding: const EdgeInsets.all(12),
-                    children: [
-                      for (final l in widget.sent) sentLine(l),
-                      for (final l in widget.pending) pendingLine(l),
-                    ],
-                  ),
-          ),
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: const BoxDecoration(
-              border: Border(top: BorderSide(color: Color(0xff334954))),
-            ),
-            child: Column(
-              children: [
-                amount('Subtotal', sub),
-                amount('ITBIS', tax),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    const Text(
-                      'TOTAL',
-                      style: TextStyle(fontWeight: FontWeight.bold),
-                    ),
-                    const Spacer(),
-                    Text(
-                      money(sub + tax),
-                      style: const TextStyle(
-                        color: gold,
-                        fontSize: 23,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                  ],
-                ),
-                if (widget.pending.isNotEmpty) ...[
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    width: double.infinity,
-                    child: FilledButton.icon(
-                      onPressed: widget.busy ? null : widget.send,
-                      icon: const Icon(Icons.send),
-                      label: Text(
-                        widget.busy ? 'ENVIANDO…' : 'ENVIAR $count A LA CUENTA',
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget amount(String name, double n) => Row(
-    children: [
-      Text(name, style: const TextStyle(color: Colors.white60)),
-      const Spacer(),
-      Text(money(n), style: const TextStyle(color: Colors.white60)),
-    ],
-  );
-
-  Widget sentLine(Line l) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 7),
-    child: Row(
-      children: [
-        const Icon(Icons.check_circle, color: green, size: 18),
-        const SizedBox(width: 8),
-        Expanded(child: Text('${qtyText(l.qty)} × ${l.name}')),
-        Text(money(l.net), style: const TextStyle(color: gold)),
-      ],
-    ),
-  );
-
-  Widget pendingLine(Line l) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      const Divider(),
-      Row(
-        children: [
-          Expanded(
-            child: Text(
-              l.name,
-              style: const TextStyle(fontWeight: FontWeight.bold),
-            ),
-          ),
-          Text(money(l.net), style: const TextStyle(color: gold)),
-        ],
-      ),
-      Row(
-        children: [
-          IconButton(
-            onPressed: l.qty <= 1 ? null : () => edit(() => l.qty--),
-            icon: const Icon(Icons.remove_circle_outline),
-          ),
-          Text(
-            qtyText(l.qty),
-            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
-          ),
-          IconButton(
-            onPressed: () => edit(() => l.qty++),
-            icon: const Icon(Icons.add_circle_outline),
-          ),
-          const Spacer(),
-          const Text(
-            'POR ENVIAR',
-            style: TextStyle(
-              color: gold,
-              fontSize: 10,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          IconButton(
-            onPressed: () => edit(() => widget.pending.remove(l)),
-            icon: const Icon(Icons.delete_outline),
-          ),
-        ],
-      ),
-    ],
   );
 }

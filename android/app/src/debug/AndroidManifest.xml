@@ -4,4 +4,8 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Solo en la compilacion de pruebas (debug): deja hablar por http con el
+         servidor local de Barsistem (http://127.0.0.1:3001 o una IP de la red).
+         La de produccion no lleva esto y sigue exigiendo https. -->
+    <application android:usesCleartextTraffic="true" />
 </manifest>
