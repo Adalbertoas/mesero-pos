@@ -35,6 +35,10 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            // Sin R8: al reducir el codigo fallaba la compilacion (":app:minifyReleaseWithR8")
+            // con los plugins de Bluetooth. La app pesa algo mas, pero compila y corre igual.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }
