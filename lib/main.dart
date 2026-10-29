@@ -1735,7 +1735,7 @@ class _OrderState extends State<OrderPage> {
                   padding: const EdgeInsets.all(14),
                   gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                     maxCrossAxisExtent: 180,
-                    mainAxisExtent: 118,
+                    mainAxisExtent: 132,
                     mainAxisSpacing: 10,
                     crossAxisSpacing: 10,
                   ),
@@ -1822,18 +1822,43 @@ class ProductTile extends StatelessWidget {
                   ),
               ],
             ),
-            const Spacer(),
-            Text(
-              p.nombre,
-              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
+            const SizedBox(height: 4),
+            Expanded(child: NombreCompleto(p.nombre)),
             Text(money(p.precio), style: const TextStyle(color: gold, fontWeight: FontWeight.bold)),
           ],
         ),
       ),
     ),
+  );
+}
+
+/// Nombre de producto que siempre se ve completo: usa el espacio que tenga y,
+/// si no cabe, achica la letra en vez de cortarlo con "…".
+class NombreCompleto extends StatelessWidget {
+  const NombreCompleto(this.texto, {super.key});
+  final String texto;
+  @override
+  Widget build(BuildContext c) => LayoutBuilder(
+    builder: (c, box) {
+      final escala = MediaQuery.textScalerOf(c);
+      var size = 15.0;
+      TextStyle style() => TextStyle(fontWeight: FontWeight.bold, fontSize: size, height: 1.1);
+      while (size > 9) {
+        final tp = TextPainter(
+          text: TextSpan(text: texto, style: style()),
+          textDirection: TextDirection.ltr,
+          textScaler: escala,
+        )..layout(maxWidth: box.maxWidth);
+        final cabe = tp.height <= box.maxHeight && !tp.didExceedMaxLines;
+        tp.dispose();
+        if (cabe) break;
+        size -= 0.5;
+      }
+      return Align(
+        alignment: Alignment.bottomLeft,
+        child: Text(texto, style: style()),
+      );
+    },
   );
 }
 

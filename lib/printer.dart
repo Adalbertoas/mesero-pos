@@ -127,7 +127,9 @@ List<int> bytesDeComanda(Comanda c, {int columnas = 32, bool reimpresion = false
       }
     }
   }
-  cmd([0x1B, 0x64, 3]); // avanza el papel para poder cortarlo
+  // Avanza el papel hasta la cuchilla y corta (parcial: queda una pestaña para
+  // que el ticket no se caiga). Las impresoras sin cuchilla solo avanzan.
+  cmd([0x1D, 0x56, 0x42, 0x00]);
   return b;
 }
 
