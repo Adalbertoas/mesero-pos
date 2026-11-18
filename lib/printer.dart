@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:permission_handler/permission_handler.dart';
@@ -146,33 +147,59 @@ List<int> bytesDePrueba(String equipo, {int columnas = 32}) => bytesDeComanda(
   columnas: columnas,
 );
 
-/// La impresora Bluetooth de quien despacha. Se elige una vez (tiene que estar
-/// vinculada en los ajustes de Bluetooth de la tablet) y se recuerda.
+/// La impresora de quien despacha. Se elige una vez y se recuerda. Puede ser:
+/// - por WiFi (red): la usan varias tablets a la vez. Recibe los mismos bytes
+///   ESC/POS por TCP, casi siempre en el puerto 9100.
+/// - por Bluetooth: tiene que estar vinculada en los ajustes de la tablet, y
+///   solo una tablet a la vez puede estar conectada.
 class Impresora {
   static const _storage = FlutterSecureStorage();
-  String mac = '', nombre = '';
-  int columnas = 32;
+  static const puertoComun = 9100;
+  String tipo = 'bluetooth', mac = '', ip = '', nombre = '';
+  int puerto = puertoComun, columnas = 32;
   Future<void> _cola = Future.value();
 
-  bool get elegida => mac.isNotEmpty;
+  bool get porRed => tipo == 'red';
+  bool get elegida => porRed ? ip.isNotEmpty : mac.isNotEmpty;
+
+  /// Cómo se le muestra a la persona: la IP (con puerto si no es el común) o la MAC.
+  String get direccion => porRed ? (puerto == puertoComun ? ip : '$ip:$puerto') : mac;
 
   Future<void> cargar() async {
     try {
+      tipo = await _storage.read(key: 'pos_impresora_tipo') ?? 'bluetooth';
       mac = await _storage.read(key: 'pos_impresora_mac') ?? '';
+      ip = await _storage.read(key: 'pos_impresora_ip') ?? '';
+      puerto = int.tryParse(await _storage.read(key: 'pos_impresora_puerto') ?? '') ?? puertoComun;
       nombre = await _storage.read(key: 'pos_impresora_nombre') ?? '';
       columnas = int.tryParse(await _storage.read(key: 'pos_impresora_columnas') ?? '') ?? 32;
     } catch (_) {}
   }
 
+  /// Elige una impresora Bluetooth vinculada.
   Future<void> elegir(String nuevaMac, String nuevoNombre) async {
-    if (nuevaMac != mac) {
-      try {
-        await PrintBluetoothThermal.disconnect;
-      } catch (_) {}
-    }
+    if (porRed || nuevaMac != mac) await _soltarBluetooth();
+    tipo = 'bluetooth';
     mac = nuevaMac;
     nombre = nuevoNombre;
     await _guardar();
+  }
+
+  /// Elige una impresora de red (WiFi o cable al router).
+  Future<void> elegirRed(String nuevaIp, {int nuevoPuerto = puertoComun, String nuevoNombre = 'Impresora WiFi'}) async {
+    // Si venía de Bluetooth, la suelta para que otra tablet la pueda usar.
+    if (!porRed) await _soltarBluetooth();
+    tipo = 'red';
+    ip = nuevaIp;
+    puerto = nuevoPuerto;
+    nombre = nuevoNombre;
+    await _guardar();
+  }
+
+  Future<void> _soltarBluetooth() async {
+    try {
+      await PrintBluetoothThermal.disconnect;
+    } catch (_) {}
   }
 
   Future<void> ancho(int cols) async {
@@ -182,7 +209,10 @@ class Impresora {
 
   Future<void> _guardar() async {
     try {
+      await _storage.write(key: 'pos_impresora_tipo', value: tipo);
       await _storage.write(key: 'pos_impresora_mac', value: mac);
+      await _storage.write(key: 'pos_impresora_ip', value: ip);
+      await _storage.write(key: 'pos_impresora_puerto', value: '$puerto');
       await _storage.write(key: 'pos_impresora_nombre', value: nombre);
       await _storage.write(key: 'pos_impresora_columnas', value: '$columnas');
     } catch (_) {}
@@ -215,6 +245,7 @@ class Impresora {
 
   Future<String?> _imprimir(List<int> bytes) async {
     if (!elegida) return 'No hay impresora elegida.';
+    if (porRed) return _imprimirRed(bytes);
     try {
       if (!await permiso()) return 'Falta el permiso de Bluetooth para esta app.';
       if (!await PrintBluetoothThermal.bluetoothEnabled) return 'El Bluetooth está apagado.';
@@ -236,4 +267,104 @@ class Impresora {
       return 'No se pudo imprimir en $nombre.';
     }
   }
+
+  /// Por red: conecta, manda la comanda y suelta enseguida. La impresora
+  /// atiende una conexión a la vez; si otra tablet está imprimiendo en ese
+  /// momento no contesta, y se vuelve a intentar unas veces.
+  Future<String?> _imprimirRed(List<int> bytes) async {
+    Socket? s;
+    for (var intento = 1; s == null; intento++) {
+      try {
+        s = await Socket.connect(ip, puerto, timeout: const Duration(seconds: 3));
+      } catch (_) {
+        if (intento == 4) return 'No se pudo conectar con $nombre ($direccion). ¿Está encendida y en el mismo WiFi?';
+        await Future.delayed(Duration(milliseconds: 700 * intento));
+      }
+    }
+    // Ya conectó: de aquí en adelante no se reintenta, para no imprimir la
+    // comanda dos veces si la primera sí salió.
+    try {
+      // Algunas impresoras mandan su estado; se lee y se descarta.
+      s.listen((_) {}, onError: (_) {}, cancelOnError: true);
+      s.add(bytes);
+      await s.flush().timeout(const Duration(seconds: 10));
+      await s.close().timeout(const Duration(seconds: 5));
+      return null;
+    } on TimeoutException {
+      return '$nombre ($direccion) no responde.';
+    } catch (_) {
+      return 'No se pudo imprimir en $nombre ($direccion).';
+    } finally {
+      s.destroy();
+    }
+  }
+
+  /// Busca impresoras en la red de la tablet: prueba el puerto 9100 en las
+  /// 254 direcciones de su subred, muchas a la vez. Tarda unos segundos.
+  /// [progreso] va de 0 a 1.
+  static Future<List<String>> buscarEnRed({void Function(double)? progreso}) async {
+    final propias = <String>{};
+    try {
+      for (final i in await NetworkInterface.list(type: InternetAddressType.IPv4)) {
+        for (final a in i.addresses) {
+          if (_privada(a.address)) propias.add(a.address);
+        }
+      }
+    } catch (_) {}
+    if (propias.isEmpty) throw const ApiException(0, 'La tablet no está conectada a ningún WiFi.');
+
+    final candidatas = <String>{};
+    for (final p in propias) {
+      final base = p.substring(0, p.lastIndexOf('.') + 1);
+      for (var n = 1; n <= 254; n++) {
+        if (!propias.contains('$base$n')) candidatas.add('$base$n');
+      }
+    }
+    final lista = candidatas.toList(), halladas = <String>[];
+    var siguiente = 0, hechas = 0;
+    Future<void> trabajador() async {
+      while (siguiente < lista.length) {
+        final ip = lista[siguiente++];
+        if (await responde(ip, puertoComun, espera: const Duration(milliseconds: 900))) halladas.add(ip);
+        progreso?.call(++hechas / lista.length);
+      }
+    }
+
+    await Future.wait([for (var i = 0; i < 48; i++) trabajador()]);
+    halladas.sort((a, b) => _ordenIp(a).compareTo(_ordenIp(b)));
+    return halladas;
+  }
+
+  /// Si en [ip]:[puerto] hay algo escuchando (una impresora, casi seguro).
+  static Future<bool> responde(String ip, int puerto, {Duration espera = const Duration(seconds: 3)}) async {
+    try {
+      final s = await Socket.connect(ip, puerto, timeout: espera);
+      s.destroy();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Solo redes locales (WiFi o cable), no la de datos del celular.
+  static bool _privada(String ip) {
+    final p = ip.split('.').map(int.tryParse).toList();
+    if (p.length != 4 || p.contains(null)) return false;
+    return p[0] == 10 || (p[0] == 192 && p[1] == 168) || (p[0] == 172 && p[1]! >= 16 && p[1]! <= 31);
+  }
+
+  static int _ordenIp(String ip) => ip.split('.').fold(0, (n, x) => n * 256 + (int.tryParse(x) ?? 0));
+}
+
+/// Lee lo que escribe la persona: "192.168.1.50" o "192.168.1.50:9100".
+/// Devuelve null si no es una IP válida.
+({String ip, int puerto})? leerDireccion(String texto) {
+  final t = texto.trim();
+  final partes = t.split(':');
+  if (partes.length > 2) return null;
+  final ip = InternetAddress.tryParse(partes[0]);
+  if (ip == null || ip.type != InternetAddressType.IPv4) return null;
+  final puerto = partes.length == 2 ? int.tryParse(partes[1]) : Impresora.puertoComun;
+  if (puerto == null || puerto < 1 || puerto > 65535) return null;
+  return (ip: ip.address, puerto: puerto);
 }

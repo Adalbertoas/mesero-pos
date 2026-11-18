@@ -1874,6 +1874,8 @@ class PrinterPage extends StatefulWidget {
 
 class _PrinterState extends State<PrinterPage> {
   List<({String nombre, String mac})>? encontradas;
+  List<String>? enRed;
+  double? buscandoRed;
   List<Comanda>? comandas;
   String error = '';
   bool busy = false;
@@ -1897,10 +1899,104 @@ class _PrinterState extends State<PrinterPage> {
     }
   }
 
+  Future<void> buscarRed() async {
+    setState(() {
+      busy = true;
+      error = '';
+      encontradas = null;
+      enRed = null;
+      buscandoRed = 0;
+    });
+    try {
+      final l = await Impresora.buscarEnRed(
+        progreso: (p) {
+          if (mounted) setState(() => buscandoRed = p);
+        },
+      );
+      if (mounted) setState(() => enRed = l);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => error = e.message);
+    } catch (_) {
+      if (mounted) setState(() => error = 'No se pudo buscar en la red WiFi.');
+    } finally {
+      if (mounted) {
+        setState(() {
+          busy = false;
+          buscandoRed = null;
+        });
+      }
+    }
+  }
+
+  Future<void> elegirRed(String ip, int puerto) async {
+    await impresora.elegirRed(ip, nuevoPuerto: puerto);
+    if (!mounted) return;
+    setState(() {
+      enRed = null;
+      error = '';
+    });
+    snack('Impresora WiFi elegida (${impresora.direccion}). Imprime una prueba para confirmar.');
+  }
+
+  Future<void> escribirIp() async {
+    final campo = TextEditingController(text: impresora.porRed ? impresora.direccion : '');
+    String? aviso;
+    final d = await showDialog<({String ip, int puerto})>(
+      context: context,
+      builder: (dc) => StatefulBuilder(
+        builder: (dc, setD) {
+          void aceptar() {
+            final d = leerDireccion(campo.text);
+            if (d == null) {
+              setD(() => aviso = 'Escribe una IP como 192.168.1.50');
+            } else {
+              Navigator.pop(dc, d);
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('IP de la impresora'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: campo,
+                  autofocus: true,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: InputDecoration(hintText: '192.168.1.50', errorText: aviso),
+                  onSubmitted: (_) => aceptar(),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Sale en la hoja de configuración: apaga la impresora y préndela con el botón FEED apretado.',
+                  style: TextStyle(color: Colors.white60, fontSize: 13),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(dc), child: const Text('CANCELAR')),
+              FilledButton(onPressed: aceptar, child: const Text('USAR')),
+            ],
+          );
+        },
+      ),
+    );
+    campo.dispose();
+    if (d == null || !mounted) return;
+    setState(() => busy = true);
+    final ok = await Impresora.responde(d.ip, d.puerto);
+    if (!mounted) return;
+    setState(() => busy = false);
+    await elegirRed(d.ip, d.puerto);
+    if (!ok) snack('Ojo: ${impresora.direccion} no respondió ahora. Quedó guardada; revisa que esté encendida y en el mismo WiFi.');
+  }
+
   Future<void> buscar() async {
     setState(() {
       busy = true;
       error = '';
+      enRed = null;
     });
     try {
       final l = await impresora.vinculadas();
@@ -1946,19 +2042,33 @@ class _PrinterState extends State<PrinterPage> {
               children: [
                 Row(
                   children: [
-                    Icon(Icons.print, color: impresora.elegida ? gold : Colors.white38),
+                    Icon(
+                      impresora.elegida ? (impresora.porRed ? Icons.wifi : Icons.bluetooth) : Icons.print,
+                      color: impresora.elegida ? gold : Colors.white38,
+                    ),
                     const SizedBox(width: 10),
                     Expanded(
-                      child: Text(
-                        impresora.elegida ? impresora.nombre : 'Sin impresora elegida',
-                        style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            impresora.elegida ? impresora.nombre : 'Sin impresora elegida',
+                            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                          ),
+                          if (impresora.elegida)
+                            Text(
+                              '${impresora.porRed ? 'WiFi' : 'Bluetooth'} · ${impresora.direccion}',
+                              style: const TextStyle(color: Colors.white60, fontSize: 13),
+                            ),
+                        ],
                       ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'La impresora de quien despacha. Tiene que estar vinculada antes en los ajustes de Bluetooth de la tablet.',
+                  'La impresora de quien despacha. Por WiFi la pueden usar varias tablets a la vez. '
+                  'Por Bluetooth solo una, y tiene que estar vinculada antes en los ajustes de la tablet.',
                   style: TextStyle(color: Colors.white60),
                 ),
                 const SizedBox(height: 12),
@@ -1968,9 +2078,19 @@ class _PrinterState extends State<PrinterPage> {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     FilledButton.icon(
+                      onPressed: busy ? null : buscarRed,
+                      icon: const Icon(Icons.wifi_find),
+                      label: const Text('BUSCAR EN WIFI'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : escribirIp,
+                      icon: const Icon(Icons.edit),
+                      label: const Text('ESCRIBIR IP'),
+                    ),
+                    OutlinedButton.icon(
                       onPressed: busy ? null : buscar,
                       icon: const Icon(Icons.bluetooth_searching),
-                      label: Text(impresora.elegida ? 'CAMBIAR' : 'ELEGIR IMPRESORA'),
+                      label: const Text('BLUETOOTH'),
                     ),
                     OutlinedButton.icon(
                       onPressed: busy || !impresora.elegida ? null : probar,
@@ -1995,6 +2115,34 @@ class _PrinterState extends State<PrinterPage> {
                     padding: const EdgeInsets.only(top: 10),
                     child: Text(error, style: const TextStyle(color: red)),
                   ),
+                if (buscandoRed != null) ...[
+                  const Divider(height: 24),
+                  const Text('Buscando impresoras en el WiFi…', style: TextStyle(color: Colors.white70)),
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(value: buscandoRed, color: gold),
+                ],
+                if (enRed != null) ...[
+                  const Divider(height: 24),
+                  if (enRed!.isEmpty)
+                    const Text(
+                      'No se encontró ninguna impresora en este WiFi. Revisa que esté encendida y en la misma red, '
+                      'o usa ESCRIBIR IP.',
+                      style: TextStyle(color: Colors.white70),
+                    ),
+                  for (final ip in enRed!)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        impresora.porRed && impresora.ip == ip && impresora.puerto == Impresora.puertoComun
+                            ? Icons.check_circle
+                            : Icons.wifi,
+                        color: gold,
+                      ),
+                      title: Text('Impresora en $ip'),
+                      subtitle: const Text('Toca para usarla'),
+                      onTap: () => elegirRed(ip, Impresora.puertoComun),
+                    ),
+                ],
                 if (encontradas != null) ...[
                   const Divider(height: 24),
                   if (encontradas!.isEmpty)
@@ -2005,7 +2153,10 @@ class _PrinterState extends State<PrinterPage> {
                   for (final b in encontradas!)
                     ListTile(
                       contentPadding: EdgeInsets.zero,
-                      leading: Icon(b.mac == impresora.mac ? Icons.check_circle : Icons.bluetooth, color: gold),
+                      leading: Icon(
+                        !impresora.porRed && b.mac == impresora.mac ? Icons.check_circle : Icons.bluetooth,
+                        color: gold,
+                      ),
                       title: Text(b.nombre.isEmpty ? b.mac : b.nombre),
                       subtitle: Text(b.mac),
                       onTap: () async {
